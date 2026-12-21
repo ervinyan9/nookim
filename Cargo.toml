@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nookim-sdk",
+    "crates/nookim-platform",
+    "crates/nookim-kernel",
+    "crates/nookim-shell",
+    "crates/nookim-app",
+    "modules/mod-calculator",
+    "modules/mod-clipboard",
+    "modules/mod-launcher",
+    "modules/mod-proc",
+    "modules/mod-screenshot",
+    "modules/mod-system-doctor",
+    "modules/mod-quick-run",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+nookim-sdk = { path = "crates/nookim-sdk" }
+nookim-platform = { path = "crates/nookim-platform" }
+nookim-kernel = { path = "crates/nookim-kernel" }
+nookim-shell = { path = "crates/nookim-shell" }
+mod-calculator = { path = "modules/mod-calculator" }
+mod-clipboard = { path = "modules/mod-clipboard" }
+mod-launcher = { path = "modules/mod-launcher" }
+mod-proc = { path = "modules/mod-proc" }
+mod-screenshot = { path = "modules/mod-screenshot" }
+mod-system-doctor = { path = "modules/mod-system-doctor" }
+mod-quick-run = { path = "modules/mod-quick-run" }
+
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+nucleo-matcher = "0.3"
+pinyin = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# 开发构建也对依赖与像素处理热路径开启优化：截屏解码、PNG 编码、钉图与剪贴板图片在 debug 下可快 10~100 倍
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.nookim-platform]
+opt-level = 3

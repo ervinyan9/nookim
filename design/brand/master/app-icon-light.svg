@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="silver-bg" x1="160" y1="64" x2="864" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5F7FA"/>
+      <stop offset="55%" stop-color="#E7EBF1"/>
+      <stop offset="100%" stop-color="#D7DDE6"/>
+    </linearGradient>
+    <linearGradient id="silver-rim" x1="512" y1="48" x2="512" y2="976" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="50%" stop-color="#64748B" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="graphite-mark" x1="256" y1="224" x2="768" y2="768" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#353B45"/>
+      <stop offset="100%" stop-color="#171B21"/>
+    </linearGradient>
+    <filter id="mark-depth-light" x="-12%" y="-12%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#0F172A" flood-opacity="0.16"/>
+    </filter>
+  </defs>
+  <rect x="48" y="48" width="928" height="928" rx="212" fill="url(#silver-bg)"/>
+  <rect x="56" y="56" width="912" height="912" rx="204" stroke="url(#silver-rim)" stroke-width="16"/>
+  <g filter="url(#mark-depth-light)">
+    <path d="M292 732V388A96 96 0 0 1 388 292H732" stroke="url(#graphite-mark)" stroke-width="112" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="690" cy="690" r="88" fill="url(#graphite-mark)"/>
+  </g>
+</svg>

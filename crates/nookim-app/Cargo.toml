@@ -1,0 +1,18 @@
+[package]
+name = "nookim-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mod-calculator.workspace = true
+mod-clipboard.workspace = true
+mod-launcher.workspace = true
+mod-proc.workspace = true
+mod-quick-run.workspace = true
+mod-screenshot.workspace = true
+mod-system-doctor.workspace = true
+nookim-kernel.workspace = true
+nookim-platform.workspace = true
+nookim-sdk.workspace = true
+nookim-shell.workspace = true

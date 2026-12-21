@@ -1,0 +1,10 @@
+/target
+/dist
+.DS_Store
+.nookim-data
+*.db-shm
+*.db-wal
+
+# 私人本地文档与内网规划，仅保留在本地，不提交到开源仓库
+docs/remote-link-plan.md
+*.local.md

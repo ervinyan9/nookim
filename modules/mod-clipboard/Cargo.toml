@@ -1,0 +1,13 @@
+[package]
+name = "mod-clipboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nookim-platform.workspace = true
+nookim-sdk.workspace = true
+nucleo-matcher.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,846 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>桌角 · Nookim — 视觉语言与图标母版 V1.0</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+    }
+    .tabular { font-variant-numeric: tabular-nums; }
+    .mono { font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; }
+    .keycap {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 22px;
+      height: 21px;
+      padding: 0 6px;
+      border-radius: 4px;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+    }
+    .nook-row-selected {
+      position: relative;
+    }
+    /* 桌角签名 L 型亮银直角折线焦点：内缩 4px，6×10px，2px 线宽 */
+    .nook-corner-mark {
+      position: absolute;
+      top: 4px;
+      left: 4px;
+      width: 6px;
+      height: 10px;
+      pointer-events: none;
+    }
+    .kit-toast {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%) translateY(10px);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 140ms cubic-bezier(0.2, 0, 0, 1), transform 140ms cubic-bezier(0.2, 0, 0, 1);
+      z-index: 90;
+    }
+    .kit-toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+  </style>
+</head>
+<body class="antialiased transition-colors duration-200">
+  <!-- Sticky Top Bar -->
+  <header id="kit-header" class="sticky top-0 z-40 backdrop-blur-xl">
+    <div class="max-w-5xl mx-auto px-5 h-14 flex items-center justify-between gap-4">
+      <div class="flex items-center gap-3 min-w-0">
+        <span id="hdr-mark" class="w-6 h-6 flex items-center justify-center shrink-0"></span>
+        <div class="flex items-baseline gap-2.5 min-w-0">
+          <span class="text-sm font-semibold tracking-tight truncate">桌角 · Nookim</span>
+          <span id="hdr-sub" class="text-xs truncate hidden sm:inline">视觉语言与图标母版 V1.0</span>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 shrink-0 text-xs">
+        <button id="btn-os" type="button" class="px-2.5 py-1.5 rounded-md font-medium flex items-center gap-1.5 cursor-pointer transition-colors"></button>
+        <button id="btn-theme" type="button" class="px-2.5 py-1.5 rounded-md font-medium flex items-center gap-1.5 cursor-pointer transition-colors"></button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-5xl mx-auto px-5 py-8 space-y-10">
+
+    <!-- SECTION 01: App Icon & Multi-size Optical Scale -->
+    <section class="space-y-4">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold tracking-tight">01 · 品牌主图标与多尺寸实测（方案 A · Seat 落座）</h2>
+          <p class="sec-desc text-xs mt-0.5">深色烟熏钛金属底板为主版，沿圆角自然过渡环形倒角描边（无顶部孤立横线），16px 使用独立像素修正几何。</p>
+        </div>
+        <span class="sec-desc text-xs mono">master/app-icon-dark.svg</span>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <!-- Main App Icons -->
+        <div id="card-app-icons" class="lg:col-span-7 p-5 rounded-xl flex flex-col justify-between gap-6">
+          <div class="flex flex-wrap items-end justify-between gap-6">
+            <div class="flex items-end gap-5">
+              <div class="flex flex-col items-center gap-2">
+                <div id="app-dark-128"></div>
+                <span class="meta-text text-xs mono">128 · 主版</span>
+              </div>
+              <div class="flex flex-col items-center gap-2">
+                <div id="app-dark-64"></div>
+                <span class="meta-text text-xs mono">64</span>
+              </div>
+              <div class="flex flex-col items-center gap-2">
+                <div id="app-dark-32"></div>
+                <span class="meta-text text-xs mono">32</span>
+              </div>
+            </div>
+            <div class="flex flex-col items-center gap-2 pl-4 border-l border-current/10">
+              <div id="app-light-64"></div>
+              <span class="meta-text text-xs mono">阳极银对照</span>
+            </div>
+          </div>
+
+          <!-- Monochrome optical sizes -->
+          <div id="mono-scale-bar" class="pt-4 border-t flex flex-wrap items-center justify-between gap-4">
+            <span class="meta-text text-xs">单色几何阶梯（16px 独立光学修正）</span>
+            <div class="flex items-end gap-5">
+              <div class="flex flex-col items-center gap-1.5">
+                <div id="mark-48"></div>
+                <span class="meta-text text-[11px] mono">48</span>
+              </div>
+              <div class="flex flex-col items-center gap-1.5">
+                <div id="mark-32"></div>
+                <span class="meta-text text-[11px] mono">32</span>
+              </div>
+              <div class="flex flex-col items-center gap-1.5">
+                <div id="mark-24"></div>
+                <span class="meta-text text-[11px] mono">24</span>
+              </div>
+              <div class="flex flex-col items-center gap-1.5">
+                <div id="mark-20"></div>
+                <span class="meta-text text-[11px] mono">20</span>
+              </div>
+              <div class="flex flex-col items-center gap-1.5">
+                <div id="mark-16"></div>
+                <span class="meta-text text-[11px] mono">16*</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- System Dock / Taskbar Mixing Preview -->
+        <div id="card-os-mix" class="lg:col-span-5 p-5 rounded-xl flex flex-col justify-between gap-5">
+          <div class="space-y-2.5">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-medium">Windows 任务栏混排（28px）</span>
+              <span class="meta-text mono">Dark Taskbar</span>
+            </div>
+            <div class="px-4 py-2.5 rounded-lg flex items-center justify-center gap-3.5" style="background:#181B20;border:1px solid rgba(255,255,255,0.10)">
+              <span id="win-mix-1"></span>
+              <span id="win-mix-2"></span>
+              <span id="win-mix-3"></span>
+              <span id="win-mix-nookim" class="relative p-1 rounded-md" style="background:rgba(255,255,255,0.08)"></span>
+              <span id="win-mix-4"></span>
+            </div>
+          </div>
+
+          <div class="space-y-2.5">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-medium">macOS Dock 混排（40px）</span>
+              <span class="meta-text mono">Translucent Dock</span>
+            </div>
+            <div class="px-4 py-2.5 rounded-2xl flex items-center justify-center gap-3" style="background:rgba(148,163,184,0.18);border:1px solid rgba(255,255,255,0.22)">
+              <span id="mac-mix-1"></span>
+              <span id="mac-mix-2"></span>
+              <span id="mac-mix-3"></span>
+              <span id="mac-mix-nookim"></span>
+              <span id="mac-mix-4"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 02: System Tray 3-State Icons -->
+    <section class="space-y-4">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold tracking-tight">02 · 系统托盘三态定案（方案 C · 定位止挡）</h2>
+          <p class="sec-desc text-xs mt-0.5">完整桌角（3px 实体轮廓）与圆点始终完整不动，暂停落下水平止挡条，异常落下 4×4px 实心菱形。</p>
+        </div>
+        <span class="sec-desc text-xs mono">states/{normal,paused,attention}-16.svg</span>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-4" id="tray-cards"></div>
+    </section>
+
+    <!-- SECTION 03: Color & Material System -->
+    <section class="space-y-4">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold tracking-tight">03 · 双材质语义色板与材质分级</h2>
+          <p class="sec-desc text-xs mt-0.5">点击任意色卡可复制色值；随右上角主题开关实时对照烟熏钛 / 阳极银两套 Token。</p>
+        </div>
+        <span class="sec-desc text-xs mono">nookim-shell::theme</span>
+      </div>
+
+      <div id="token-grid" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-2.5"></div>
+    </section>
+
+    <!-- SECTION 04: Unified Functional SVG Icon Set -->
+    <section class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-sm font-semibold tracking-tight">04 · 全套矢量几何功能图标库（实体切面 + 精锐线性）</h2>
+          <p class="sec-desc text-xs mt-0.5">20×20 整数像素网格精调（无半透明灰底）：主体容器用实心切面+干净镂空，路径方向用 2px 精锐线性。</p>
+        </div>
+        <div id="icon-size-tabs" class="flex items-center gap-1 p-1 rounded-lg text-xs"></div>
+      </div>
+
+      <div id="icon-library-grid" class="grid grid-cols-3 sm:grid-cols-6 lg:grid-cols-8 gap-2.5"></div>
+    </section>
+
+    <!-- SECTION 05: Production UI Primitives -->
+    <section class="space-y-4">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold tracking-tight">05 · 基础控件与桌角 L 型焦点实物图</h2>
+          <p class="sec-desc text-xs mt-0.5">严格遵循 4px 网格、1px 切线与零解释文案纪律；以下组件将 1:1 搬运至 GPUI 实现。</p>
+        </div>
+        <span class="sec-desc text-xs mono">L-Corner Focus · Keycaps · Menus · Pin Frame</span>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <!-- Left col: List rows with signature L corner focus + Conflict / Status bars -->
+        <div id="comp-list-card" class="lg:col-span-7 p-4 rounded-xl space-y-3">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-medium">列表行与桌角签名 L 型焦点</span>
+            <span class="meta-text mono">Row 36–40px · L 6×10px / 2px</span>
+          </div>
+          <div id="demo-list-rows" class="space-y-1"></div>
+
+          <div class="pt-3 border-t border-current/10 space-y-2">
+            <div class="text-xs font-medium">精准事实提示与状态条</div>
+            <div id="demo-status-bars" class="space-y-1.5"></div>
+          </div>
+
+          <div class="pt-3 border-t border-current/10 space-y-2.5">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-medium">键帽、开关与空态占位</span>
+              <span id="os-keycap-note" class="meta-text mono"></span>
+            </div>
+            <div id="demo-controls-row" class="flex flex-wrap items-center justify-between gap-3"></div>
+          </div>
+        </div>
+
+        <!-- Right col: Tray Context Menu + Pin Window Chrome -->
+        <div class="lg:col-span-5 space-y-4">
+          <div id="comp-tray-menu-card" class="p-4 rounded-xl space-y-2.5">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-medium">系统托盘右键菜单（含独立急停）</span>
+              <span class="meta-text mono">228px</span>
+            </div>
+            <div id="demo-tray-menu" class="p-1.5 rounded-[10px] space-y-0.5 text-xs"></div>
+          </div>
+
+          <div id="comp-pin-card" class="p-4 rounded-xl space-y-2.5">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-medium">桌面钉图浮窗边框（Snipaste 替代态）</span>
+              <span class="meta-text mono">1px Rim · Hover Controls</span>
+            </div>
+            <div id="demo-pin-frame" class="rounded-[8px] overflow-hidden"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 06: Wordmark, Slogan & About Lockup -->
+    <section class="space-y-4">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold tracking-tight">06 · 品牌字标、口号与关于页落款</h2>
+          <p class="sec-desc text-xs mt-0.5">口号仅出现在关于页与安装页等低频触点，日常主浮窗保持绝对克制不放 Slogan。</p>
+        </div>
+        <span class="sec-desc text-xs mono">桌角 · Nookim</span>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-12 gap-4">
+        <div id="card-about-lockup" class="md:col-span-7 p-7 rounded-xl flex flex-col items-center justify-center text-center gap-3">
+          <div id="about-app-icon"></div>
+          <div class="space-y-1 mt-1">
+            <div class="text-lg font-semibold tracking-tight">桌角 · Nookim</div>
+            <div class="text-sm font-medium">顺手的一角。</div>
+            <div class="meta-text text-xs">Always within reach.</div>
+          </div>
+          <span id="about-ver" class="px-2 py-0.5 rounded text-xs mono mt-1">v1.0.0</span>
+        </div>
+
+        <div id="card-voice-rules" class="md:col-span-5 p-5 rounded-xl flex flex-col justify-between gap-4 text-xs">
+          <div class="space-y-2">
+            <div class="font-medium">文案性格：平静 · 明确 · 简短 · 诚实</div>
+            <div id="voice-table" class="space-y-1.5"></div>
+          </div>
+          <div id="motion-spec" class="pt-3 border-t flex items-center justify-between">
+            <span class="meta-text">动效曲线（无弹簧）</span>
+            <span class="mono">cubic-bezier(0.2, 0, 0, 1)</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="kit-toast" class="kit-toast px-3 py-1.5 rounded-lg text-xs font-medium shadow-lg"></div>
+
+  <script>
+    const THEMES = {
+      dark: {
+        name: '烟熏钛',
+        en: 'Smoked Titanium',
+        pageBg: '#171A1F',
+        headerBg: 'rgba(23, 26, 31, 0.86)',
+        cardBg: '#22262D',
+        winTop: '#282C33',
+        winBottom: '#21252B',
+        elevated: 'rgba(15, 18, 22, 0.42)',
+        footerBg: '#1C1F24',
+        selectedBg: 'rgba(235, 240, 248, 0.11)',
+        selectedBorder: 'rgba(235, 240, 248, 0.28)',
+        keycapBg: '#31363F',
+        keycapBorder: 'rgba(235, 240, 248, 0.18)',
+        border: 'rgba(226, 232, 240, 0.14)',
+        divider: 'rgba(226, 232, 240, 0.10)',
+        fg: '#F4F6F9',
+        muted: '#A3ACB9',
+        metallic: '#E2E8F0',
+        switchOnBg: '#CBD5E1',
+        switchOffBg: '#3A404A',
+        switchKnob: '#181B20',
+        tokens: [
+          { name: 'surface.window_top', hex: '#282C33', role: '浮窗顶面' },
+          { name: 'surface.window_bottom', hex: '#21252B', role: '浮窗底面' },
+          { name: 'surface.footer', hex: '#1C1F24', role: '底栏固定坞' },
+          { name: 'surface.keycap', hex: '#31363F', role: '物理键帽' },
+          { name: 'surface.selected', hex: 'rgba(235,240,248,0.11)', role: '选中底色' },
+          { name: 'border.window', hex: 'rgba(226,232,240,0.22)', role: '外缘切线' },
+          { name: 'border.selected', hex: 'rgba(235,240,248,0.28)', role: '焦点倒角框' },
+          { name: 'text.primary', hex: '#F4F6F9', role: '主文字 (>9:1)' },
+          { name: 'text.muted', hex: '#A3ACB9', role: '次级元数据' },
+          { name: 'accent.metallic', hex: '#E2E8F0', role: 'L 折线/亮银' }
+        ]
+      },
+      light: {
+        name: '阳极银',
+        en: 'Anodized Silver',
+        pageBg: '#E4E8EE',
+        headerBg: 'rgba(228, 232, 238, 0.86)',
+        cardBg: '#EFF2F6',
+        winTop: '#F1F3F6',
+        winBottom: '#E7EBF0',
+        elevated: 'rgba(255, 255, 255, 0.65)',
+        footerBg: '#DFE4EC',
+        selectedBg: 'rgba(255, 255, 255, 0.84)',
+        selectedBorder: 'rgba(30, 41, 59, 0.24)',
+        keycapBg: '#F8FAFC',
+        keycapBorder: 'rgba(30, 41, 59, 0.18)',
+        border: 'rgba(30, 41, 59, 0.14)',
+        divider: 'rgba(30, 41, 59, 0.10)',
+        fg: '#171B21',
+        muted: '#556070',
+        metallic: '#1E2530',
+        switchOnBg: '#334155',
+        switchOffBg: '#CBD5E1',
+        switchKnob: '#FFFFFF',
+        tokens: [
+          { name: 'surface.window_top', hex: '#F1F3F6', role: '浮窗顶面' },
+          { name: 'surface.window_bottom', hex: '#E7EBF0', role: '浮窗底面' },
+          { name: 'surface.footer', hex: '#DFE4EC', role: '底栏固定坞' },
+          { name: 'surface.keycap', hex: '#F8FAFC', role: '物理键帽' },
+          { name: 'surface.selected', hex: 'rgba(255,255,255,0.74)', role: '选中底色' },
+          { name: 'border.window', hex: 'rgba(30,41,59,0.18)', role: '外缘切线' },
+          { name: 'border.selected', hex: 'rgba(30,41,59,0.24)', role: '焦点倒角框' },
+          { name: 'text.primary', hex: '#171B21', role: '主文字 (>9:1)' },
+          { name: 'text.muted', hex: '#556070', role: '次级元数据' },
+          { name: 'accent.metallic', hex: '#1E2530', role: 'L 折线/石墨' }
+        ]
+      }
+    };
+
+    const ICON_SIZES = [
+      { size: 16, label: '16px' },
+      { size: 20, label: '20px · 1:1' },
+      { size: 24, label: '24px' }
+    ];
+
+    // 20x20 整数像素网格精调：实体切面为主 + 局部精锐 2px 线性，无半透明灰底
+    // [id, label, kindTag, svgInner]
+    const ICON_SET = [
+      // 启动与导航
+      ['search', '搜索', '线+面',
+        `<path fill-rule="evenodd" clip-rule="evenodd" d="M9 2.5a6.5 6.5 0 1 0 3.85 11.73l3.44 3.44a1.25 1.25 0 0 0 1.77-1.77l-3.44-3.44A6.5 6.5 0 0 0 9 2.5ZM4.5 9a4.5 4.5 0 1 1 9 0 4.5 4.5 0 0 1-9 0Z" fill="currentColor"/>`],
+      ['layoutGrid', '应用入口', '面',
+        `<rect x="2" y="2" width="7" height="7" rx="1.75" fill="currentColor"/><rect x="11" y="2" width="7" height="7" rx="1.75" fill="currentColor"/><rect x="2" y="11" width="7" height="7" rx="1.75" fill="currentColor"/><circle cx="14.5" cy="14.5" r="3.5" fill="currentColor"/>`],
+      ['folder', '常用目录', '面',
+        `<path fill-rule="evenodd" clip-rule="evenodd" d="M2 5a2 2 0 0 1 2-2h3.7c.6 0 1.15.28 1.52.76L10.4 5.2H16a2 2 0 0 1 2 2V15a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5Zm2 3.2v1.3h12V8.2H4Z" fill="currentColor"/>`],
+      ['globe', '网址/搜索', '线',
+        `<circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.8"/><ellipse cx="10" cy="10" rx="3.3" ry="7.2" stroke="currentColor" stroke-width="1.6"/><path d="M3 10h14" stroke="currentColor" stroke-width="1.6"/>`],
+      ['terminal', '终端命令', '面',
+        `<path fill-rule="evenodd" clip-rule="evenodd" d="M4 3h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm1.4 4.1a.95.95 0 0 0 0 1.35L7.1 10l-1.7 1.55a.95.95 0 1 0 1.28 1.4l2.45-2.25a.95.95 0 0 0 0-1.4L6.68 7.05a.95.95 0 0 0-1.28.05ZM10.5 11.6a.95.95 0 1 0 0 1.9h3.8a.95.95 0 1 0 0-1.9h-3.8Z" fill="currentColor"/>`],
+      ['externalLink', '打开', '线+面',
+        `<path d="M10 4H4.5A1.5 1.5 0 0 0 3 5.5v10A1.5 1.5 0 0 0 4.5 17h10a1.5 1.5 0 0 0 1.5-1.5V10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M12 3h5v5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.5 10.5 16.5 3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>`],
+      ['arrowLeft', '返回', '线',
+        `<path d="M16 10H4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M9.5 5 4.5 10l5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`],
+      ['plus', '新增', '线',
+        `<path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>`],
+
+      // 快捷键与设置
+      ['settings', '设置中心', '面',
+        `<path fill-rule="evenodd" clip-rule="evenodd" d="M9.1 2.2a1.8 1.8 0 0 1 1.8 0l5.9 3.4a1.8 1.8 0 0 1 .9 1.56v5.68a1.8 1.8 0 0 1-.9 1.56l-5.9 3.4a1.8 1.8 0 0 1-1.8 0l-5.9-3.4a1.8 1.8 0 0 1-.9-1.56V7.16a1.8 1.8 0 0 1 .9-1.56l5.9-3.4ZM10 7.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6Z" fill="currentColor"/>`],
+      ['command', '快捷键', '线',
+        `<path d="M7.5 7.5V5.3a2.3 2.3 0 1 0-2.3 2.2h2.3Zm5 0V5.3a2.3 2.3 0 1 1 2.3 2.2h-2.3Zm0 5v2.2a2.3 2.3 0 1 0 2.3-2.2h-2.3Zm-5 0v2.2a2.3 2.3 0 1 1-2.3-2.2h2.3Zm0-5h5v5h-5v-5Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>`],
+      ['keyboard', 'Mac 键位', '面',
+        `<path fill-rule="evenodd" clip-rule="evenodd" d="M3.5 4h13A2.5 2.5 0 0 1 19 6.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 1 13.5v-7A2.5 2.5 0 0 1 3.5 4ZM4 7h2.2v2.2H4V7Zm3.5 0h2.2v2.2H7.5V7ZM11 7h2.2v2.2H11V7Zm3.5 0H16v2.2h-1.5V7ZM6 11.4h8v1.8H6v-1.8Z" fill="currentColor"/>`],
+      ['sliders', '模块开关', '线+面',
+        `<path d="M3 6h14M3 14h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><rect x="10.5" y="3.5" width="4.5" height="5" rx="1.2" fill="currentColor"/><rect x="5" y="11.5" width="4.5" height="5" rx="1.2" fill="currentColor"/>`],
+      ['rotateCcw', '恢复默认', '线',
+        `<path d="M4 10a6.2 6.2 0 1 0 1.8-4.4L4 7.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 3.5v4h4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`],
+      ['pauseCircle', '暂停', '面',
+        `<path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16ZM7 6.5a1 1 0 0 1 2 0v7a1 1 0 1 1-2 0v-7Zm4 0a1 1 0 0 1 2 0v7a1 1 0 1 1-2 0v-7Z" fill="currentColor"/>`],
+      ['power', '紧急停止', '线',
+        `<path d="M10 2.8v6.4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M14.7 5.2a6.8 6.8 0 1 1-9.4 0" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>`],
+      ['lock', '核心锁定', '线+面',
+        `<path d="M6.5 9V6.5a3.5 3.5 0 1 1 7 0V9" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path fill-rule="evenodd" clip-rule="evenodd" d="M5.5 8.5h9A1.5 1.5 0 0 1 16 10v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-6a1.5 1.5 0 0 1 1.5-1.5Zm4.5 3a1.4 1.4 0 1 0 0 2.8 1.4 1.4 0 0 0 0-2.8Z" fill="currentColor"/>`],
+
+      // 剪贴板与智能处理
+      ['clipboard', '剪贴板', '面',
+        `<rect x="6.5" y="1.8" width="7" height="3.2" rx="1.2" fill="currentColor"/><path fill-rule="evenodd" clip-rule="evenodd" d="M5.2 3.5H5a2 2 0 0 0-2 2V16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V5.5a2 2 0 0 0-2-2h-.2V5a1.6 1.6 0 0 1-1.6 1.6H6.8A1.6 1.6 0 0 1 5.2 5V3.5ZM6.5 9.5h7v1.8h-7V9.5Zm0 3.5h4.8v1.8H6.5V13Z" fill="currentColor"/>`],
+      ['copy', '复制/回贴', '线+面',
+        `<path d="M5.5 13H4.5A1.5 1.5 0 0 1 3 11.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5v1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/>`],
+      ['pin', '置顶/钉图', '线+面',
+        `<path d="M6.2 2.5h7.6a1 1 0 0 1 .95 1.3l-1.15 3.7 2.1 2.2a1 1 0 0 1-.73 1.7H5.03a1 1 0 0 1-.73-1.7l2.1-2.2-1.15-3.7a1 1 0 0 1 .95-1.3Z" fill="currentColor"/><path d="M10 11.4V18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>`],
+      ['trash', '删除', '面',
+        `<path d="M7.5 2h5a1 1 0 0 1 1 1v1H16a1 1 0 1 1 0 2H4a1 1 0 1 1 0-2h2.5V3a1 1 0 0 1 1-1Z" fill="currentColor"/><path fill-rule="evenodd" clip-rule="evenodd" d="M4.8 7.5h10.4l-.75 8.8A1.8 1.8 0 0 1 12.66 18H7.34a1.8 1.8 0 0 1-1.79-1.7L4.8 7.5Zm3.5 2.5a.9.9 0 0 0-.9.9v3.6a.9.9 0 1 0 1.8 0v-3.6a.9.9 0 0 0-.9-.9Zm3.4 0a.9.9 0 0 0-.9.9v3.6a.9.9 0 1 0 1.8 0v-3.6a.9.9 0 0 0-.9-.9Z" fill="currentColor"/>`],
+      ['braces', 'JSON', '线',
+        `<path d="M7.5 3.5H6.2a1.5 1.5 0 0 0-1.5 1.5v3.2a1.6 1.6 0 0 1-1.5 1.8 1.6 1.6 0 0 1 1.5 1.8V15a1.5 1.5 0 0 0 1.5 1.5h1.3M12.5 3.5h1.3a1.5 1.5 0 0 1 1.5 1.5v3.2a1.6 1.6 0 0 0 1.5 1.8 1.6 1.6 0 0 0-1.5 1.8V15a1.5 1.5 0 0 1-1.5 1.5h-1.3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`],
+      ['clock', '时间戳', '面',
+        `<path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16Zm0 3.2a1 1 0 0 0-1 1v4a1 1 0 0 0 .5.86l2.8 1.6a1 1 0 1 0 1-1.73L11 9.6V6.2a1 1 0 0 0-1-1Z" fill="currentColor"/>`],
+      ['sparkles', '上下文秒荐', '面',
+        `<path d="M9.5 2.2 11.4 7.6 16.8 9.5l-5.4 1.9-1.9 5.4-1.9-5.4-5.4-1.9 5.4-1.9 1.9-5.4Z" fill="currentColor"/><circle cx="15.8" cy="4.2" r="1.7" fill="currentColor"/>`],
+      ['image', '图片记录', '面',
+        `<path fill-rule="evenodd" clip-rule="evenodd" d="M4 3h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2.8 3.2a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2ZM4 14.8h12v-1.6l-2.8-2.8a1 1 0 0 0-1.42 0L9.8 12.4l-1.6-1.6a1 1 0 0 0-1.42 0L4 13.6v1.2Z" fill="currentColor"/>`],
+
+      // 截屏标注与双端同步
+      ['crop', '框选截屏', '线',
+        `<path d="M6 2.5v10.5a1 1 0 0 0 1 1h10.5M14 17.5V7a1 1 0 0 0-1-1H2.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>`],
+      ['square', '矩形标注', '线',
+        `<rect x="3" y="4" width="14" height="12" rx="1.8" stroke="currentColor" stroke-width="2"/>`],
+      ['arrowUpRight', '箭头标注', '线',
+        `<path d="M5 15 15 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M8 5h7v7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`],
+      ['grid', '马赛克', '面',
+        `<rect x="2.5" y="2.5" width="4.4" height="4.4" rx="1" fill="currentColor"/><rect x="13.1" y="2.5" width="4.4" height="4.4" rx="1" fill="currentColor"/><rect x="7.8" y="7.8" width="4.4" height="4.4" rx="1" fill="currentColor"/><rect x="2.5" y="13.1" width="4.4" height="4.4" rx="1" fill="currentColor"/><rect x="13.1" y="13.1" width="4.4" height="4.4" rx="1" fill="currentColor"/><rect x="8.4" y="3.1" width="3.2" height="3.2" rx="0.6" stroke="currentColor" stroke-width="1.3"/><rect x="3.1" y="8.4" width="3.2" height="3.2" rx="0.6" stroke="currentColor" stroke-width="1.3"/><rect x="13.7" y="8.4" width="3.2" height="3.2" rx="0.6" stroke="currentColor" stroke-width="1.3"/><rect x="8.4" y="13.7" width="3.2" height="3.2" rx="0.6" stroke="currentColor" stroke-width="1.3"/>`],
+      ['shieldCheck', '权限正常', '面',
+        `<path fill-rule="evenodd" clip-rule="evenodd" d="M10.45 2.1a1.2 1.2 0 0 0-.9 0L3.7 4.4A1.2 1.2 0 0 0 3 5.5v4.3c0 4.3 2.9 7.3 6.7 8.6a1.1 1.1 0 0 0 .6 0c3.8-1.3 6.7-4.3 6.7-8.6V5.5a1.2 1.2 0 0 0-.7-1.1l-5.85-2.3Zm3.1 6.3a1 1 0 0 0-1.42-1.42L9.2 9.9 7.87 8.58A1 1 0 0 0 6.45 10l2.04 2.04a1 1 0 0 0 1.42 0l3.64-3.64Z" fill="currentColor"/>`],
+      ['alertTriangle', '冲突/警告', '面',
+        `<path fill-rule="evenodd" clip-rule="evenodd" d="M8.5 3.3a1.75 1.75 0 0 1 3 0l6.2 10.9A1.75 1.75 0 0 1 16.2 17H3.8a1.75 1.75 0 0 1-1.5-2.8L8.5 3.3ZM10 7a1 1 0 0 0-1 1v3.2a1 1 0 1 0 2 0V8a1 1 0 0 0-1-1Zm0 6.1a1.15 1.15 0 1 0 0 2.3 1.15 1.15 0 0 0 0-2.3Z" fill="currentColor"/>`],
+      ['laptop', '双端设备', '线+面',
+        `<rect x="3" y="3.5" width="14" height="10" rx="1.8" fill="currentColor"/><path d="M1.5 16h17" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>`],
+      ['download', '保存/导出', '线+面',
+        `<path d="M10 3v9.2M6.5 9 10 12.5 13.5 9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 13.5h2V15h10v-1.5h2V16a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 16v-2.5Z" fill="currentColor"/>`]
+    ];
+
+    let state = {
+      theme: 'dark',
+      os: 'windows',
+      iconSizeIdx: 1, // default 20px · 1:1
+      demoSwitchOn: true
+    };
+
+    const $ = id => document.getElementById(id);
+
+    function iconSvg(name, size = 20) {
+      const found = ICON_SET.find(x => x[0] === name) || ICON_SET[0];
+      return `<svg width="${size}" height="${size}" viewBox="0 0 20 20" fill="none" aria-hidden="true">${found[3]}</svg>`;
+    }
+
+    function markSvg(size, variant = 'normal') {
+      if (size <= 16) {
+        let extra = '';
+        if (variant === 'paused') {
+          extra = `<path d="M7 7H14V9H7Z"/>`;
+        } else if (variant === 'attention') {
+          extra = `<path d="M9 6L11 8L9 10L7 8Z"/>`;
+        }
+        return `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <path d="M5 2H14V5H6Q5 5 5 6V14H2V5Q2 2 5 2Z"/>
+          ${extra}
+          <circle cx="12" cy="12" r="2"/>
+        </svg>`;
+      }
+      return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M5 19V8A3 3 0 0 1 8 5H19" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="17.25" cy="17.25" r="2.75" fill="currentColor"/>
+      </svg>`;
+    }
+
+    function trayStateMagnifiedSvg(size, variant) {
+      let extra = '';
+      if (variant === 'paused') {
+        extra = `<path d="M7 7H14V9H7Z"/>`;
+      } else if (variant === 'attention') {
+        extra = `<path d="M9 6L11 8L9 10L7 8Z"/>`;
+      }
+      return `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path d="M5 2H14V5H6Q5 5 5 6V14H2V5Q2 2 5 2Z"/>
+        ${extra}
+        <circle cx="12" cy="12" r="2"/>
+      </svg>`;
+    }
+
+    // 成品 App 主图标：柔和环绕渐变描边，无顶部直线横杠
+    function appIconSvg(size, variant = 'dark', uid = 'a') {
+      const dark = variant === 'dark';
+      const sw = size <= 32 ? 124 : 112;
+      const rimW = size <= 32 ? 28 : 16;
+      return `
+        <svg width="${size}" height="${size}" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="bg-${uid}" x1="160" y1="64" x2="864" y2="960" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="${dark ? '#3E4249' : '#F5F7FA'}"/>
+              <stop offset="52%" stop-color="${dark ? '#2B2E34' : '#E7EBF1'}"/>
+              <stop offset="100%" stop-color="${dark ? '#1E2025' : '#D7DDE6'}"/>
+            </linearGradient>
+            <linearGradient id="rim-${uid}" x1="512" y1="48" x2="512" y2="976" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#FFFFFF" stop-opacity="${dark ? '0.26' : '0.92'}"/>
+              <stop offset="48%" stop-color="${dark ? '#CBD5E1' : '#64748B'}" stop-opacity="${dark ? '0.11' : '0.16'}"/>
+              <stop offset="100%" stop-color="${dark ? '#000000' : '#1E293B'}" stop-opacity="${dark ? '0.36' : '0.22'}"/>
+            </linearGradient>
+            <linearGradient id="mk-${uid}" x1="256" y1="224" x2="768" y2="768" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="${dark ? '#F2F4F7' : '#353B45'}"/>
+              <stop offset="55%" stop-color="${dark ? '#D4D8DF' : '#242932'}"/>
+              <stop offset="100%" stop-color="${dark ? '#A8B0BC' : '#171B21'}"/>
+            </linearGradient>
+            <filter id="sh-${uid}" x="-12%" y="-12%" width="124%" height="128%">
+              <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="${dark ? '#0C0E12' : '#0F172A'}" flood-opacity="${dark ? '0.50' : '0.16'}"/>
+            </filter>
+          </defs>
+          <rect x="48" y="48" width="928" height="928" rx="212" fill="url(#bg-${uid})"/>
+          <rect x="56" y="56" width="912" height="912" rx="204" stroke="url(#rim-${uid})" stroke-width="${rimW}"/>
+          <g filter="url(#sh-${uid})">
+            <path d="M292 732V388A96 96 0 0 1 388 292H732" stroke="url(#mk-${uid})" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="690" cy="690" r="${size <= 32 ? 96 : 88}" fill="url(#mk-${uid})"/>
+          </g>
+        </svg>
+      `;
+    }
+
+    function fakeSysApp(size, bg, glyph) {
+      return `<span class="inline-flex items-center justify-center rounded-[23%] text-white shrink-0" style="width:${size}px;height:${size}px;background:${bg};box-shadow:0 1px 3px rgba(0,0,0,0.28)">${glyph}</span>`;
+    }
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = $('kit-toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 1800);
+    }
+
+    function render() {
+      const t = THEMES[state.theme];
+      document.body.style.background = t.pageBg;
+      document.body.style.color = t.fg;
+
+      $('kit-header').style.background = t.headerBg;
+      $('kit-header').style.borderBottom = `1px solid ${t.divider}`;
+      $('hdr-mark').innerHTML = markSvg(22);
+      $('hdr-mark').style.color = t.metallic;
+      $('hdr-sub').style.color = t.muted;
+
+      $('btn-os').innerHTML = `${iconSvg('laptop', 15, 2.0)}<span>${state.os === 'windows' ? 'Windows 键帽' : 'macOS 键帽'}</span>`;
+      $('btn-os').style.background = t.keycapBg;
+      $('btn-os').style.border = `1px solid ${t.keycapBorder}`;
+      $('btn-os').style.color = t.fg;
+
+      $('btn-theme').innerHTML = `<span>${t.name} · ${t.en}</span>`;
+      $('btn-theme').style.background = t.selectedBg;
+      $('btn-theme').style.border = `1px solid ${t.selectedBorder}`;
+      $('btn-theme').style.color = t.fg;
+
+      document.querySelectorAll('.sec-desc, .meta-text').forEach(el => el.style.color = t.muted);
+      ['card-app-icons', 'card-os-mix', 'comp-list-card', 'comp-tray-menu-card', 'comp-pin-card', 'card-about-lockup', 'card-voice-rules'].forEach(id => {
+        const el = $(id);
+        el.style.background = t.cardBg;
+        el.style.border = `1px solid ${t.border}`;
+      });
+      $('mono-scale-bar').style.borderColor = t.divider;
+      $('motion-spec').style.borderColor = t.divider;
+
+      // Section 01: App Icons & Optical Marks
+      $('app-dark-128').innerHTML = appIconSvg(112, 'dark', 'd128');
+      $('app-dark-64').innerHTML = appIconSvg(64, 'dark', 'd64');
+      $('app-dark-32').innerHTML = appIconSvg(32, 'dark', 'd32');
+      $('app-light-64').innerHTML = appIconSvg(64, 'light', 'l64');
+
+      $('mark-48').innerHTML = markSvg(44);
+      $('mark-32').innerHTML = markSvg(32);
+      $('mark-24').innerHTML = markSvg(24);
+      $('mark-20').innerHTML = markSvg(20);
+      $('mark-16').innerHTML = markSvg(16);
+
+      // System taskbar & dock mix
+      $('win-mix-1').innerHTML = fakeSysApp(26, 'linear-gradient(180deg,#F5C451,#D99B26)', iconSvg('folder', 14, 1.8));
+      $('win-mix-2').innerHTML = fakeSysApp(26, 'linear-gradient(135deg,#0EA5E9,#2563EB)', iconSvg('globe', 14, 1.8));
+      $('win-mix-3').innerHTML = fakeSysApp(26, 'linear-gradient(135deg,#38BDF8,#0284C7)', iconSvg('braces', 14, 1.8));
+      $('win-mix-nookim').innerHTML = appIconSvg(26, 'dark', 'wmix');
+      $('win-mix-4').innerHTML = fakeSysApp(26, '#1E2229', iconSvg('terminal', 14, 1.8));
+
+      $('mac-mix-1').innerHTML = fakeSysApp(38, 'linear-gradient(180deg,#60B6FF,#2563EB)', iconSvg('folder', 19, 1.8));
+      $('mac-mix-2').innerHTML = fakeSysApp(38, 'linear-gradient(135deg,#38BDF8,#1D4ED8)', iconSvg('globe', 19, 1.8));
+      $('mac-mix-3').innerHTML = fakeSysApp(38, 'linear-gradient(135deg,#22C55E,#15803D)', iconSvg('clipboard', 19, 1.8));
+      $('mac-mix-nookim').innerHTML = appIconSvg(38, 'dark', 'mmix');
+      $('mac-mix-4').innerHTML = fakeSysApp(38, '#1E2229', iconSvg('terminal', 19, 1.8));
+
+      // Section 02: Tray 3 states (方案 C · 定位止挡)
+      const traySpecs = [
+        { key: 'normal', title: '状态一 · 正常运行', tip: '桌角 · Nookim', desc: '完整桌角与落点，无附加止挡，表示服务就绪' },
+        { key: 'paused', title: '状态二 · 键位已暂停', tip: '桌角 · 已挂起 · 远程桌面', desc: '内部落下水平机械止挡条，完整桌角与圆点保持不变' },
+        { key: 'attention', title: '状态三 · 异常提醒', tip: '桌角 · 主热键注册失败', desc: '内部落下 4×4px 实心菱形定位块，仅提示需处理持续异常' }
+      ];
+      $('tray-cards').innerHTML = traySpecs.map(s => `
+        <div class="p-4 rounded-xl flex flex-col justify-between gap-4" style="background:${t.cardBg};border:1px solid ${t.border}">
+          <div class="space-y-1">
+            <div class="text-xs font-semibold">${s.title}</div>
+            <div class="text-xs" style="color:${t.muted}">${s.desc}</div>
+          </div>
+          <div class="flex items-center justify-between gap-3">
+            <div class="flex items-center gap-3">
+              <div class="w-12 h-12 rounded-lg flex items-center justify-center" style="background:${t.elevated};border:1px solid ${t.divider};color:${t.metallic}">
+                ${trayStateMagnifiedSvg(34, s.key)}
+              </div>
+              <div class="space-y-1.5">
+                <div class="px-2.5 py-1 rounded flex items-center gap-2 text-xs" style="background:#15181D;color:#F4F6F9;border:1px solid rgba(255,255,255,0.12)">
+                  ${markSvg(16, s.key)}
+                  <span class="mono text-[11px] opacity-70">深色托盘 16px</span>
+                </div>
+                <div class="px-2.5 py-1 rounded flex items-center gap-2 text-xs" style="background:#EEF1F5;color:#171B21;border:1px solid rgba(15,23,42,0.14)">
+                  ${markSvg(16, s.key)}
+                  <span class="mono text-[11px] opacity-70">浅色托盘 16px</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="text-[11px] mono pt-2 border-t" style="border-color:${t.divider};color:${t.muted}">悬停提示：${s.tip}</div>
+        </div>
+      `).join('');
+
+      // Section 03: Tokens
+      $('token-grid').innerHTML = t.tokens.map(tk => `
+        <button type="button" data-copy="${tk.hex}" class="tok-btn p-2.5 rounded-lg text-left space-y-2 cursor-pointer transition-colors"
+                style="background:${t.cardBg};border:1px solid ${t.border};color:${t.fg}">
+          <div class="h-9 rounded-md border" style="background:${tk.hex};border-color:${t.divider}"></div>
+          <div class="space-y-0.5">
+            <div class="text-xs font-medium mono truncate">${tk.name}</div>
+            <div class="flex items-center justify-between gap-1 text-[11px]" style="color:${t.muted}">
+              <span class="truncate">${tk.role}</span>
+              <span class="mono truncate">${tk.hex.startsWith('#') ? tk.hex : 'rgba'}</span>
+            </div>
+          </div>
+        </button>
+      `).join('');
+      document.querySelectorAll('.tok-btn').forEach(el => {
+        el.addEventListener('click', () => {
+          navigator.clipboard?.writeText(el.dataset.copy).catch(() => {});
+          showToast(`已复制色值 ${el.dataset.copy}`);
+        });
+      });
+
+      // Section 04: Functional Icon Library
+      const curSize = ICON_SIZES[state.iconSizeIdx];
+      $('icon-size-tabs').style.background = t.cardBg;
+      $('icon-size-tabs').style.border = `1px solid ${t.border}`;
+      $('icon-size-tabs').innerHTML = ICON_SIZES.map((opt, idx) => {
+        const act = idx === state.iconSizeIdx;
+        return `<button type="button" data-iopt="${idx}" class="iopt-btn px-2.5 py-1 rounded-md mono cursor-pointer"
+                  style="background:${act ? t.selectedBg : 'transparent'};border:1px solid ${act ? t.selectedBorder : 'transparent'};color:${act ? t.fg : t.muted}">${opt.label}</button>`;
+      }).join('');
+      document.querySelectorAll('.iopt-btn').forEach(el => {
+        el.addEventListener('click', () => {
+          state.iconSizeIdx = Number(el.dataset.iopt);
+          render();
+        });
+      });
+
+      $('icon-library-grid').innerHTML = ICON_SET.map(([id, label, kind]) => `
+        <button type="button" data-icopy="${id}" data-ikind="${kind}" class="ic-btn p-3 rounded-lg flex flex-col items-center justify-center gap-2 cursor-pointer"
+                style="background:${t.cardBg};border:1px solid ${t.border};color:${t.fg}">
+          <span class="h-7 flex items-center justify-center" style="color:${t.metallic}">${iconSvg(id, curSize.size)}</span>
+          <span class="text-xs truncate max-w-full">${label}</span>
+        </button>
+      `).join('');
+      document.querySelectorAll('.ic-btn').forEach(el => {
+        el.addEventListener('click', () => showToast(`图标：nookim.${el.dataset.icopy}（${el.dataset.ikind} · ${curSize.size}px）`));
+      });
+
+      // Section 05: Primitives
+      const mk = state.os === 'macos' ? '⌘' : 'Ctrl';
+      const ak = state.os === 'macos' ? '⌥' : 'Alt';
+      $('demo-list-rows').innerHTML = `
+        <!-- Selected Row with signature L-corner -->
+        <div class="nook-row-selected h-[40px] pl-3.5 pr-3 rounded-[7px] flex items-center justify-between gap-3"
+             style="background:${t.selectedBg};border:1px solid ${t.selectedBorder}">
+          <svg class="nook-corner-mark" viewBox="0 0 6 10" fill="none">
+            <path d="M1 9V2C1 1.45 1.45 1 2 1H5.5" stroke="${t.metallic}" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <div class="flex items-center gap-2.5 min-w-0">
+            ${fakeSysApp(20, 'linear-gradient(135deg,#38BDF8,#0284C7)', iconSvg('braces', 12, 1.8))}
+            <span class="text-sm font-medium truncate">Visual Studio Code</span>
+            <span class="text-xs truncate" style="color:${t.muted}">代码编辑器</span>
+          </div>
+          <div class="flex items-center gap-1 shrink-0">
+            <span class="keycap">${ak}</span><span class="keycap">1</span>
+          </div>
+        </div>
+
+        <!-- Clipboard Suggestion Row -->
+        <div class="h-[38px] pl-3.5 pr-3 rounded-[7px] flex items-center justify-between gap-3"
+             style="background:${t.elevated};border:1px solid ${t.divider}">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="w-5 h-5 rounded flex items-center justify-center shrink-0" style="background:${t.keycapBg};color:${t.metallic}">${iconSvg('braces', 15, 2.0)}</span>
+            <span class="text-xs font-medium truncate">格式化剪贴板 JSON</span>
+            <span class="text-xs mono truncate" style="color:${t.muted}">12 秒前</span>
+          </div>
+          <span class="keycap">↵</span>
+        </div>
+
+        <!-- Normal Row -->
+        <div class="h-[36px] pl-3.5 pr-3 rounded-[7px] flex items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="w-5 h-5 rounded flex items-center justify-center shrink-0" style="background:${t.keycapBg};color:${t.muted}">${iconSvg('folder', 15, 2.0)}</span>
+            <span class="text-xs font-medium truncate">nookim</span>
+            <span class="text-xs mono truncate" style="color:${t.muted}">${state.os === 'windows' ? 'D:\\project\\nookim' : '~/projects/nookim'}</span>
+          </div>
+          <span class="text-xs" style="color:${t.muted}">打开</span>
+        </div>
+      `;
+
+      $('demo-status-bars').innerHTML = `
+        <div class="px-3 py-2 rounded-[7px] flex items-center justify-between gap-2 text-xs" style="background:${t.elevated};border:1px solid ${t.selectedBorder}">
+          <span class="flex items-center gap-2 min-w-0">${iconSvg('alertTriangle', 16, 2.0)}<span class="truncate">与 Mac Command 层冲突 (${ak}+C)，原快捷键已保留</span></span>
+          <span class="mono shrink-0" style="color:${t.muted}">冲突拦截</span>
+        </div>
+        <div class="px-3 py-2 rounded-[7px] flex items-center justify-between gap-2 text-xs" style="background:${t.elevated};border:1px solid ${t.divider}">
+          <span class="flex items-center gap-2 min-w-0">${iconSvg('pauseCircle', 16, 2.0)}<span class="truncate">已挂起 · GameViewer.exe</span></span>
+          <span class="mono shrink-0" style="color:${t.muted}">自动挂起</span>
+        </div>
+      `;
+
+      $('os-keycap-note').textContent = state.os === 'windows' ? 'Windows 修饰键' : 'macOS 修饰键';
+      const caps = state.os === 'windows' ? ['Ctrl', 'Alt', 'Shift', 'Win', '↵', 'Esc'] : ['⌘', '⌥', '⌃', '⇧', '↵', 'Esc'];
+      $('demo-controls-row').innerHTML = `
+        <div class="flex flex-wrap items-center gap-1.5">
+          ${caps.map(c => `<span class="keycap">${c}</span>`).join('')}
+        </div>
+        <button id="demo-sw-btn" type="button" role="switch" aria-checked="${state.demoSwitchOn}" class="flex items-center gap-2 text-xs cursor-pointer" style="color:${state.demoSwitchOn ? t.fg : t.muted}">
+          <span>${state.demoSwitchOn ? '已开启' : '已关闭'}</span>
+          <span class="w-8 h-[18px] rounded-full p-0.5 flex items-center transition-all" style="background:${state.demoSwitchOn ? t.switchOnBg : t.switchOffBg};justify-content:${state.demoSwitchOn ? 'flex-end' : 'flex-start'}">
+            <span class="w-3.5 h-3.5 rounded-full block" style="background:${t.switchKnob}"></span>
+          </span>
+        </button>
+      `;
+      $('demo-sw-btn').addEventListener('click', () => { state.demoSwitchOn = !state.demoSwitchOn; render(); });
+
+      // Tray context menu preview
+      const trayItems = [
+        { icon: 'search', label: '呼出桌角', k: state.os === 'macos' ? '⌥Space' : 'Alt+Space', sel: true },
+        ...(state.os === 'windows' ? [
+          { icon: 'pauseCircle', label: '暂停 Mac 键位', k: 'Ctrl+Alt+M' },
+          { icon: 'power', label: '紧急停止键位', k: 'Ctrl+Space+Esc' }
+        ] : []),
+        { sep: true },
+        { icon: 'settings', label: '设置', k: `${mk},` },
+        { icon: 'power', label: '退出桌角', k: '' }
+      ];
+      $('demo-tray-menu').style.background = t.footerBg;
+      $('demo-tray-menu').style.border = `1px solid ${t.border}`;
+      $('demo-tray-menu').innerHTML = trayItems.map(it => {
+        if (it.sep) return `<div class="my-1 h-px" style="background:${t.divider}"></div>`;
+        return `
+          <div class="h-[32px] px-2.5 rounded-md flex items-center justify-between gap-2"
+               style="background:${it.sel ? t.selectedBg : 'transparent'};border:1px solid ${it.sel ? t.selectedBorder : 'transparent'}">
+            <span class="flex items-center gap-2 min-w-0">
+              <span style="color:${it.sel ? t.metallic : t.muted}">${iconSvg(it.icon, 16, 2.0)}</span>
+              <span class="truncate">${it.label}</span>
+            </span>
+            ${it.k ? `<span class="mono text-[11px] shrink-0" style="color:${t.muted}">${it.k}</span>` : ''}
+          </div>
+        `;
+      }).join('');
+
+      // Pin window frame preview
+      $('demo-pin-frame').style.background = t.winBottom;
+      $('demo-pin-frame').style.border = `1px solid ${t.selectedBorder}`;
+      $('demo-pin-frame').innerHTML = `
+        <div class="h-7 px-2.5 flex items-center justify-between text-[11px] mono border-b" style="background:${t.footerBg};border-color:${t.divider};color:${t.muted}">
+          <span class="flex items-center gap-1.5">${iconSvg('pin', 14, 2.0)}<span>PIN · 100%</span></span>
+          <span class="flex items-center gap-2"><span>滚轮缩放</span><span>×</span></span>
+        </div>
+        <div class="p-3 mono text-xs space-y-1">
+          <div style="color:${t.muted}">// 示例钉图内容（支持拖拽与透明置顶）</div>
+          <div>cargo build --workspace --release</div>
+        </div>
+      `;
+
+      // Section 06: About lockup & Voice table
+      $('about-app-icon').innerHTML = appIconSvg(76, 'dark', 'ab76');
+      $('about-ver').style.background = t.keycapBg;
+      $('about-ver').style.border = `1px solid ${t.keycapBorder}`;
+      $('about-ver').style.color = t.muted;
+
+      const voicePairs = [
+        ['复制完成', '已复制'],
+        ['自动粘贴', '已回贴'],
+        ['键位冲突', '已占用 · 截屏'],
+        ['远程挂起', '已挂起 · 远程桌面'],
+        ['直连超时', '无法直连']
+      ];
+      $('voice-table').innerHTML = voicePairs.map(([k, v]) => `
+        <div class="flex items-center justify-between py-1 px-2.5 rounded-md" style="background:${t.elevated};border:1px solid ${t.divider}">
+          <span style="color:${t.muted}">${k}</span>
+          <span class="font-medium">${v}</span>
+        </div>
+      `).join('');
+
+      document.querySelectorAll('.keycap').forEach(el => {
+        el.style.background = t.keycapBg;
+        el.style.color = t.fg;
+        el.style.border = `1px solid ${t.keycapBorder}`;
+      });
+      $('kit-toast').style.background = t.footerBg;
+      $('kit-toast').style.color = t.fg;
+      $('kit-toast').style.border = `1px solid ${t.selectedBorder}`;
+    }
+
+    $('btn-theme').addEventListener('click', () => {
+      state.theme = state.theme === 'dark' ? 'light' : 'dark';
+      render();
+    });
+    $('btn-os').addEventListener('click', () => {
+      state.os = state.os === 'windows' ? 'macos' : 'windows';
+      render();
+    });
+
+    render();
+  </script>
+</body>
+</html>

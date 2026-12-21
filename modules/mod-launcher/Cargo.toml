@@ -1,0 +1,14 @@
+[package]
+name = "mod-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nookim-platform.workspace = true
+nookim-sdk.workspace = true
+notify = "8"
+nucleo-matcher.workspace = true
+pinyin.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="titanium-bg" x1="160" y1="64" x2="864" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3E4249"/>
+      <stop offset="52%" stop-color="#2B2E34"/>
+      <stop offset="100%" stop-color="#1E2025"/>
+    </linearGradient>
+    <linearGradient id="titanium-rim" x1="512" y1="48" x2="512" y2="976" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#CBD5E1" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="silver-mark" x1="256" y1="224" x2="768" y2="768" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F2F4F7"/>
+      <stop offset="55%" stop-color="#D4D8DF"/>
+      <stop offset="100%" stop-color="#A8B0BC"/>
+    </linearGradient>
+    <linearGradient id="silver-dot" x1="608" y1="608" x2="776" y2="776" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F4F6F9"/>
+      <stop offset="100%" stop-color="#BAC1CC"/>
+    </linearGradient>
+    <filter id="mark-depth" x="-12%" y="-12%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#0C0E12" flood-opacity="0.52"/>
+    </filter>
+  </defs>
+  <rect x="48" y="48" width="928" height="928" rx="212" fill="url(#titanium-bg)"/>
+  <rect x="56" y="56" width="912" height="912" rx="204" stroke="url(#titanium-rim)" stroke-width="16"/>
+  <g filter="url(#mark-depth)">
+    <path d="M292 732V388A96 96 0 0 1 388 292H732" stroke="url(#silver-mark)" stroke-width="112" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="690" cy="690" r="88" fill="url(#silver-dot)"/>
+  </g>
+</svg>

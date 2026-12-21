@@ -1,0 +1,8 @@
+[package]
+name = "mod-system-doctor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nookim-sdk.workspace = true

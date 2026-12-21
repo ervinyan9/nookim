@@ -1,0 +1,17 @@
+[package]
+name = "nookim-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+image = { version = "0.25", default-features = false }
+mod-clipboard.workspace = true
+mod-launcher.workspace = true
+nookim-kernel.workspace = true
+nookim-platform.workspace = true
+nookim-sdk.workspace = true
+raw-window-handle = "0.6"
+smallvec = "1"

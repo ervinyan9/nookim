@@ -1,0 +1,11 @@
+[package]
+name = "mod-proc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+listeners = "0.6"
+nookim-sdk.workspace = true
+serde.workspace = true
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }

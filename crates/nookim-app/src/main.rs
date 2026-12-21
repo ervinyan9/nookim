@@ -1,0 +1,499 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use mod_calculator::CalculatorModule;
+use mod_clipboard::ClipboardModule;
+use mod_launcher::{LauncherModule, QuicklinkItem, WorkspaceItem};
+use mod_proc::ProcModule;
+use mod_quick_run::QuickRunModule;
+use mod_screenshot::ScreenshotModule;
+use mod_system_doctor::SystemDoctorModule;
+use nookim_kernel::{
+    ACTION_CLIPBOARD_OPEN, ACTION_LAUNCHER_TOGGLE, ACTION_SCREENSHOT_CAPTURE, ActionRegistry,
+    ConfigService, HotkeyRegistry, LogicalWorkspace, ModuleSupervisor, ScopedStorage,
+};
+use nookim_platform::{
+    IpcRequest, KeymapHostHandle, acquire_single_instance, create_platform_hal,
+    is_autostart_enabled, is_kanata_running, run_keymap_worker_main, send_ipc_request,
+    show_system_notification, start_ipc_server, start_platform_daemon,
+};
+use nookim_sdk::HotkeySpec;
+use nookim_shell::{ShellRuntime, run_shell};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+
+    // 独立隔离子进程模式：`nookim-app --worker keymap [--exclude a;b;c]`
+    if let Some(pos) = args.iter().position(|a| a == "--worker")
+        && args.get(pos + 1).map(String::as_str) == Some("keymap")
+    {
+        let excluded = args
+            .iter()
+            .position(|a| a == "--exclude")
+            .and_then(|i| args.get(i + 1))
+            .map(|raw| {
+                raw.split(';')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        run_keymap_worker_main(excluded);
+        return;
+    }
+
+    if args.iter().any(|a| a == "--doctor") {
+        run_doctor();
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("notify") {
+        run_notify_cli(&args[2..]);
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("ping") {
+        run_ping_cli();
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("proc") {
+        run_proc_cli(&args[2..]);
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--export-config") {
+        let out_path = args.get(pos + 1).map(PathBuf::from);
+        run_export_config(out_path);
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--import-config") {
+        let in_path = args.get(pos + 1).map(PathBuf::from);
+        run_import_config(in_path);
+        return;
+    }
+
+    let _single_instance = match acquire_single_instance() {
+        Some(guard) => guard,
+        None => {
+            println!("Nookim is already running; signaled existing instance.");
+            return;
+        }
+    };
+
+    let data_dir = default_data_dir();
+    let config_dir = data_dir.join("config");
+    let db_path = data_dir.join("nookim.db");
+
+    let platform: Arc<dyn nookim_platform::PlatformHal> = Arc::from(create_platform_hal());
+    let mut config = ConfigService::load_or_create(&config_dir, platform.os_name())
+        .expect("failed to initialize nookim layered config");
+
+    // 首次启动时若本机常用项目目录存在且工作区为空，自动引导填入 1 条示例工作区，开箱可搜
+    if config.shared.workspaces.is_empty()
+        && let Ok(cwd) = std::env::current_dir()
+        && let Some(folder_name) = cwd.file_name().and_then(|s| s.to_str())
+    {
+        let ws_id = format!("ws.{}", folder_name.to_ascii_lowercase());
+        config.shared.workspaces.push(LogicalWorkspace {
+            id: ws_id.clone(),
+            label: folder_name.to_string(),
+            alias: Some("nk".into()),
+        });
+        config
+            .device
+            .workspace_paths
+            .insert(ws_id, cwd.to_string_lossy().to_string());
+        let _ = config.save_all();
+    }
+
+    let actions = ActionRegistry::with_core_defaults();
+    let mut hotkeys = HotkeyRegistry::for_current_os(config.platform.windows_mac_keymap_enabled);
+    hotkeys.sync_from_actions(&actions, &config.platform.hotkeys);
+
+    let primary_hk = hotkeys
+        .get(ACTION_LAUNCHER_TOGGLE)
+        .and_then(|e| e.binding.clone());
+    let screenshot_hk = hotkeys
+        .get(ACTION_SCREENSHOT_CAPTURE)
+        .and_then(|e| e.binding.clone());
+    let clipboard_hk = hotkeys
+        .get(ACTION_CLIPBOARD_OPEN)
+        .and_then(|e| e.binding.clone());
+    let fallback_hk = config
+        .device
+        .fallback_launcher_hotkey
+        .as_deref()
+        .and_then(HotkeySpec::parse);
+
+    let daemon = Arc::new(start_platform_daemon(
+        primary_hk.as_ref(),
+        fallback_hk.as_ref(),
+        screenshot_hk.as_ref(),
+        clipboard_hk.as_ref(),
+    ));
+    if let Some(conflict) = &daemon.hotkey_status().conflict_note
+        && !daemon.hotkey_status().used_fallback
+    {
+        hotkeys.mark_external_conflict(ACTION_LAUNCHER_TOGGLE, conflict.clone());
+    }
+    if let Some(conflict) = &daemon.screenshot_hotkey_status().conflict_note
+        && !daemon.screenshot_hotkey_status().used_fallback
+    {
+        hotkeys.mark_external_conflict(ACTION_SCREENSHOT_CAPTURE, conflict.clone());
+    }
+    if let Some(conflict) = &daemon.clipboard_hotkey_status().conflict_note
+        && !daemon.clipboard_hotkey_status().used_fallback
+    {
+        hotkeys.mark_external_conflict(ACTION_CLIPBOARD_OPEN, conflict.clone());
+    }
+
+    let _ipc_server = match start_ipc_server() {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!("nookim ipc listener warning: {err}");
+            None
+        }
+    };
+
+    let storage = Arc::new(
+        ScopedStorage::open_file(&db_path).expect("failed to initialize nookim sqlite storage"),
+    );
+
+    let keymap = Arc::new(KeymapHostHandle::new(
+        config.platform.keymap_excluded_apps.clone(),
+    ));
+    if cfg!(target_os = "windows")
+        && config.platform.windows_mac_keymap_enabled
+        && !is_kanata_running()
+    {
+        let _ = keymap.start();
+    }
+
+    let (workspaces, quicklinks) = build_launcher_entries(&config);
+    let (launcher_module, launcher_handle) = LauncherModule::new(workspaces, quicklinks);
+    let (clipboard_module, clipboard_handle) = ClipboardModule::new(
+        config.shared.clipboard_smart_suggest,
+        config.shared.clipboard_excluded_apps.clone(),
+    );
+
+    let mut supervisor =
+        ModuleSupervisor::new(storage, platform.clone(), data_dir.join("modules"));
+    supervisor.register(Box::new(launcher_module));
+    supervisor.register(Box::new(ProcModule::new()));
+    supervisor.register(Box::new(CalculatorModule::default()));
+    supervisor.register(Box::new(clipboard_module));
+    supervisor.register(Box::new(ScreenshotModule));
+    supervisor.register(Box::new(QuickRunModule::default()));
+    supervisor.register(Box::new(SystemDoctorModule::default()));
+
+    run_shell(ShellRuntime {
+        supervisor: Arc::new(Mutex::new(supervisor)),
+        config: Arc::new(Mutex::new(config)),
+        actions: Arc::new(Mutex::new(actions)),
+        hotkeys: Arc::new(Mutex::new(hotkeys)),
+        platform,
+        daemon,
+        launcher: launcher_handle,
+        clipboard: clipboard_handle,
+        keymap,
+        config_dir,
+    });
+}
+
+fn build_launcher_entries(config: &ConfigService) -> (Vec<WorkspaceItem>, Vec<QuicklinkItem>) {
+    let workspaces = config
+        .shared
+        .workspaces
+        .iter()
+        .filter_map(|ws| {
+            let local_path = config.device.workspace_paths.get(&ws.id)?.clone();
+            Some(WorkspaceItem::new(
+                ws.id.clone(),
+                ws.label.clone(),
+                ws.alias.clone(),
+                local_path,
+            ))
+        })
+        .collect();
+
+    let quicklinks = config
+        .shared
+        .quicklinks
+        .iter()
+        .map(|ql| {
+            QuicklinkItem::new(
+                ql.id.clone(),
+                ql.title.clone(),
+                ql.url_template.clone(),
+                ql.keyword.clone(),
+            )
+        })
+        .collect();
+
+    (workspaces, quicklinks)
+}
+
+fn run_doctor() {
+    let hal = create_platform_hal();
+    let report = hal.inspect_permissions();
+    let front = hal.snapshot_frontmost_window();
+    let monitors = hal.list_monitors();
+    let data_dir = default_data_dir();
+    let scanned_apps = mod_launcher::scanner::scan_installed_apps().len();
+
+    println!("OS: {}", hal.os_name());
+    println!("DataDir: {}", data_dir.display());
+    println!("AutoStart: {}", is_autostart_enabled());
+    println!("KanataRunning: {}", is_kanata_running());
+    println!("IndexedApps: {scanned_apps}");
+    println!("SecureInputActive: {}", report.secure_input_active);
+    println!(
+        "Frontmost: {} (pid={:?}, privilege={:?})",
+        front.app_name, front.pid, front.privilege
+    );
+    println!("Monitors ({}):", monitors.len());
+    for mon in monitors {
+        println!(
+            "  - {} [primary={}] work=({}, {}, {}x{}) scale={:.2}x",
+            mon.name,
+            mon.is_primary,
+            mon.work_x,
+            mon.work_y,
+            mon.work_width,
+            mon.work_height,
+            mon.scale_factor
+        );
+    }
+    println!("Permissions:");
+    for item in report.items {
+        println!("  - {:?}: {:?}", item.kind, item.state);
+    }
+}
+
+fn run_export_config(out_path: Option<PathBuf>) {
+    let hal = create_platform_hal();
+    let config_dir = default_data_dir().join("config");
+    let config = match ConfigService::load_or_create(&config_dir, hal.os_name()) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("加载配置失败: {err}");
+            std::process::exit(1);
+        }
+    };
+    let target = out_path.unwrap_or_else(|| config.default_bundle_path());
+    match config.export_bundle_to_file(&target) {
+        Ok(summary) => {
+            println!("配置包导出成功: {}", summary.path.display());
+            println!(
+                "  schema=v{} os={} workspaces={} quicklinks={} hotkeys={} (已严格排除 Device 本地路径与 Secrets 密钥)",
+                summary.schema_version,
+                summary.os,
+                summary.workspaces_count,
+                summary.quicklinks_count,
+                summary.hotkeys_count
+            );
+        }
+        Err(err) => {
+            eprintln!("导出配置包失败: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_import_config(in_path: Option<PathBuf>) {
+    let hal = create_platform_hal();
+    let config_dir = default_data_dir().join("config");
+    let mut config = match ConfigService::load_or_create(&config_dir, hal.os_name()) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("加载配置失败: {err}");
+            std::process::exit(1);
+        }
+    };
+    let target = in_path.unwrap_or_else(|| config.default_bundle_path());
+    match config.import_bundle_from_file(&target) {
+        Ok(report) => {
+            println!("配置包导入成功: {}", target.display());
+            if report.missing_workspace_bindings.is_empty() {
+                println!("  所有逻辑工作区均已绑定本机目录。");
+            } else {
+                println!(
+                    "  以下逻辑工作区需要在本机设置中心「设备与同步」重绑本地路径 ({} 个):",
+                    report.missing_workspace_bindings.len()
+                );
+                for ws in &report.missing_workspace_bindings {
+                    println!("    - {ws}");
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("导入配置包失败: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_notify_cli(args: &[String]) {
+    let mut title: Option<String> = None;
+    let mut subtitle: Option<String> = None;
+    let mut body = String::new();
+    let mut url: Option<String> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--title" | "-t" => {
+                title = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--subtitle" | "-s" => {
+                subtitle = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--body" | "-b" | "--message" | "-m" => {
+                if let Some(v) = args.get(i + 1) {
+                    body = v.clone();
+                }
+                i += 2;
+            }
+            "--url" | "-u" => {
+                url = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other if title.is_none() && !other.starts_with('-') => {
+                title = Some(other.to_string());
+                i += 1;
+            }
+            other if body.is_empty() && !other.starts_with('-') => {
+                body = other.to_string();
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let Some(title) = title.filter(|s| !s.trim().is_empty()) else {
+        eprintln!("用法: nookim notify --title <标题> [--body <正文>] [--subtitle <副标题>] [--url <链接>] [--json]");
+        std::process::exit(2);
+    };
+
+    let req = IpcRequest::Notify {
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        body: body.clone(),
+        url: url.clone(),
+    };
+
+    match send_ipc_request(&req) {
+        Ok(resp) if resp.ok => {
+            if json_out {
+                println!(
+                    "{{\"ok\":true,\"via\":\"{}\"}}",
+                    resp.delivered_via.as_deref().unwrap_or("ipc")
+                );
+            } else {
+                println!("已通过桌角发送通知: {title}");
+            }
+        }
+        _ => match show_system_notification(&title, subtitle.as_deref(), &body, url.as_deref()) {
+            Ok(()) => {
+                if json_out {
+                    println!("{{\"ok\":true,\"via\":\"direct\"}}");
+                } else {
+                    println!("桌角未运行，已直接发送系统通知: {title}");
+                }
+            }
+            Err(err) => {
+                if json_out {
+                    eprintln!("{{\"ok\":false,\"error\":\"{}\"}}", err.to_string().replace('"', "'"));
+                } else {
+                    eprintln!("发送通知失败: {err}");
+                }
+                std::process::exit(1);
+            }
+        },
+    }
+}
+
+fn run_ping_cli() {
+    match send_ipc_request(&IpcRequest::Ping) {
+        Ok(resp) if resp.ok => {
+            println!(
+                "pong (version={})",
+                resp.version.as_deref().unwrap_or("unknown")
+            );
+        }
+        Ok(resp) => {
+            eprintln!(
+                "nookim ipc error: {}",
+                resp.message.as_deref().unwrap_or("unknown")
+            );
+            std::process::exit(1);
+        }
+        Err(err) => {
+            eprintln!("nookim 未运行或 IPC 不可达: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_proc_cli(args: &[String]) {
+    let filter = args
+        .first()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let entries = mod_proc::scan_dev_processes();
+    for entry in entries {
+        if !filter.is_empty()
+            && !entry.ports.iter().any(|p| p.to_string().contains(&filter))
+            && !entry.display_name.to_ascii_lowercase().contains(&filter)
+            && entry.pid.to_string() != filter
+        {
+            continue;
+        }
+        let port_label = if entry.ports.is_empty() {
+            "-".into()
+        } else {
+            entry
+                .ports
+                .iter()
+                .map(|p| format!("http://localhost:{p}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        println!(
+            "PID {:<7} {:<28} {:<30} {:.0} MB",
+            entry.pid, entry.display_name, port_label, entry.memory_mb
+        );
+    }
+}
+
+fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local_app_data).join("Nookim");
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            return PathBuf::from(profile).join(".nookim");
+        }
+        PathBuf::from(".nookim-data")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join(".local/share/nookim")
+        } else {
+            PathBuf::from(".nookim-data")
+        }
+    }
+}
