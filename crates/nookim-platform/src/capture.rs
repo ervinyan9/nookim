@@ -1037,4 +1037,90 @@ mod tests {
         let png = cropped.encode_png().expect("png encode");
         assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
     }
+
+    #[test]
+    fn pin_toolbar_origin_top_down_prefers_outside_and_falls_back_inside() {
+        let (x, y, inside) = compute_pin_toolbar_origin_top_down(
+            600.0, 400.0, 300.0, 200.0, 0.0, 0.0, 1920.0, 1043.0, 150.0, 28.0, 6.0, 4.0,
+        );
+        assert!(!inside);
+        assert_eq!((x, y), (750.0, 606.0));
+
+        let (x2, y2, inside2) = compute_pin_toolbar_origin_top_down(
+            600.0, 833.0, 300.0, 200.0, 0.0, 0.0, 1920.0, 1043.0, 150.0, 28.0, 6.0, 4.0,
+        );
+        assert!(!inside2);
+        assert_eq!((x2, y2), (750.0, 799.0));
+
+        let (x3, y3, inside3) = compute_pin_toolbar_origin_top_down(
+            0.0, 0.0, 900.0, 1043.0, 0.0, 0.0, 1920.0, 1043.0, 150.0, 28.0, 6.0, 4.0,
+        );
+        assert!(!inside3);
+        assert_eq!((x3, y3), (906.0, 1011.0));
+
+        let (x4, y4, inside4) = compute_pin_toolbar_origin_top_down(
+            0.0, 0.0, 1920.0, 1043.0, 0.0, 0.0, 1920.0, 1043.0, 150.0, 28.0, 6.0, 4.0,
+        );
+        assert!(inside4);
+        assert!(x4 + 150.0 <= 1920.0 && y4 + 28.0 <= 1043.0);
+
+        let (x5, y5, inside5) = compute_pin_toolbar_origin_top_down(
+            -1600.0, 200.0, 300.0, 200.0, -1920.0, 0.0, 1920.0, 1080.0, 225.0, 42.0, 9.0, 6.0,
+        );
+        assert!(!inside5);
+        assert_eq!((x5, y5), (-1525.0, 409.0));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pin_toolbar_origin_top_down(
+    pin_x: f64,
+    pin_y: f64,
+    pin_w: f64,
+    pin_h: f64,
+    vis_x: f64,
+    vis_y: f64,
+    vis_w: f64,
+    vis_h: f64,
+    bar_w: f64,
+    bar_h: f64,
+    gap: f64,
+    margin: f64,
+) -> (f64, f64, bool) {
+    let vis_max_x = vis_x + vis_w;
+    let vis_max_y = vis_y + vis_h;
+    let clamp_x =
+        |x: f64| x.clamp(vis_x + margin, (vis_max_x - bar_w - margin).max(vis_x + margin));
+    let clamp_y =
+        |y: f64| y.clamp(vis_y + margin, (vis_max_y - bar_h - margin).max(vis_y + margin));
+
+    let below_y = pin_y + pin_h + gap;
+    if below_y + bar_h <= vis_max_y - margin {
+        return (clamp_x(pin_x + pin_w - bar_w).round(), below_y.round(), false);
+    }
+    let above_y = pin_y - gap - bar_h;
+    if above_y >= vis_y + margin {
+        return (clamp_x(pin_x + pin_w - bar_w).round(), above_y.round(), false);
+    }
+    let right_x = pin_x + pin_w + gap;
+    if right_x + bar_w <= vis_max_x - margin {
+        return (
+            right_x.round(),
+            clamp_y(pin_y + pin_h - bar_h).round(),
+            false,
+        );
+    }
+    let left_x = pin_x - gap - bar_w;
+    if left_x >= vis_x + margin {
+        return (
+            left_x.round(),
+            clamp_y(pin_y + pin_h - bar_h).round(),
+            false,
+        );
+    }
+    (
+        clamp_x(pin_x + pin_w - bar_w - gap).round(),
+        clamp_y(pin_y + pin_h - bar_h - gap).round(),
+        true,
+    )
 }

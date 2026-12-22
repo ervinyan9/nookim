@@ -576,33 +576,41 @@ pub fn position_native_window_exact(
 
 /// 动态调整原生浮窗透明度（`0.25..=1.0`，供钉图叠图像素对比使用）。
 pub fn set_native_window_opacity(raw_window_id: isize, alpha: f32) {
+    #[cfg(target_os = "windows")]
+    windows_capture::set_native_window_opacity_win32(raw_window_id, alpha);
     #[cfg(target_os = "macos")]
     macos::set_native_window_opacity(raw_window_id, alpha);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = (raw_window_id, alpha);
 }
 
 /// 将钉图操作栏窗口挂到钉图窗口外侧（下/上/右/左优先，无空间才退入图内），并随钉图拖动。
 pub fn show_pin_toolbar(pin_window_id: isize, toolbar_window_id: isize, width: f32, height: f32) {
+    #[cfg(target_os = "windows")]
+    windows_capture::show_pin_toolbar_win32(pin_window_id, toolbar_window_id, width, height);
     #[cfg(target_os = "macos")]
     macos::show_pin_toolbar(pin_window_id, toolbar_window_id, width, height);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = (pin_window_id, toolbar_window_id, width, height);
 }
 
 /// 隐藏并卸下钉图操作栏窗口。
 pub fn hide_pin_toolbar(pin_window_id: isize, toolbar_window_id: isize) {
+    #[cfg(target_os = "windows")]
+    windows_capture::hide_pin_toolbar_win32(pin_window_id, toolbar_window_id);
     #[cfg(target_os = "macos")]
     macos::hide_pin_toolbar(pin_window_id, toolbar_window_id);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = (pin_window_id, toolbar_window_id);
 }
 
 /// 按逻辑像素增量微移原生浮窗位置（`dy_down > 0` 表示向下移动，供方向键 1px/10px 对齐比对）。
 pub fn nudge_native_window(raw_window_id: isize, dx: f32, dy_down: f32) {
+    #[cfg(target_os = "windows")]
+    windows_capture::nudge_native_window_win32(raw_window_id, dx, dy_down);
     #[cfg(target_os = "macos")]
     macos::nudge_native_window(raw_window_id, dx, dy_down);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = (raw_window_id, dx, dy_down);
 }
 

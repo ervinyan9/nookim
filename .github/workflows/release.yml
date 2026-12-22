@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  package-macos-arm64:
+    name: package (macos-arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify host architecture
+        shell: bash
+        run: |
+          arch="$(uname -m)"
+          echo "host arch: ${arch}"
+          test "${arch}" = "arm64"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-apple-darwin-release
+
+      - name: Package macOS arm64 bundle
+        shell: bash
+        run: |
+          ./scripts/package-macos.sh --with-tests
+          mv dist/nookim-macos.zip dist/nookim-macos-arm64.zip
+          rm -f dist/nookim-macos.sha256.txt
+          (cd dist && shasum -a 256 nookim-macos-arm64.zip > nookim-macos-arm64.sha256.txt)
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nookim-macos-arm64
+          path: |
+            dist/nookim-macos-arm64.zip
+            dist/nookim-macos-arm64.sha256.txt
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 1 || 7 }}
+          if-no-files-found: error
+
+  package-windows-amd64:
+    name: package (windows-amd64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify host architecture
+        shell: pwsh
+        run: |
+          Write-Host "host arch: $env:PROCESSOR_ARCHITECTURE"
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+            throw "Expected AMD64 runner, got $env:PROCESSOR_ARCHITECTURE"
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-pc-windows-msvc-release
+
+      - name: Test workspace (skip live desktop capture)
+        shell: pwsh
+        run: cargo test --workspace -- --skip live_capture_returns_non_empty_pixels_and_detected_windows
+
+      - name: Package Windows amd64 archive
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -SkipTests
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nookim-windows-x64
+          path: |
+            dist/nookim-windows-x64.zip
+            dist/nookim-windows-x64.sha256.txt
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 1 || 7 }}
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package-macos-arm64, package-windows-amd64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/nookim-macos-arm64.zip
+            release-assets/nookim-macos-arm64.sha256.txt
+            release-assets/nookim-windows-x64.zip
+            release-assets/nookim-windows-x64.sha256.txt

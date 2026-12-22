@@ -211,23 +211,7 @@ unsafe fn save_hbitmap_to_png(hbmp: HBITMAP, out_path: &Path) -> bool {
         return false;
     }
 
-    // 检查是否属于老式 24bpp 图标（全部 alpha=0 但 RGB 非零）
-    let (bgra_chunks, _) = bgra.as_chunks::<4>();
-    let any_alpha = bgra_chunks.iter().any(|px| px[3] != 0);
-    let mut rgba = vec![0u8; bgra.len()];
-    let (rgba_chunks, _) = rgba.as_chunks_mut::<4>();
-    for (src, dst) in bgra_chunks.iter().zip(rgba_chunks.iter_mut()) {
-        dst[0] = src[2]; // R
-        dst[1] = src[1]; // G
-        dst[2] = src[0]; // B
-        dst[3] = if any_alpha {
-            src[3]
-        } else if src[0] != 0 || src[1] != 0 || src[2] != 0 {
-            255
-        } else {
-            0
-        };
-    }
+    let rgba = bgra_icon_to_straight_rgba(&bgra);
 
     let tmp = out_path.with_extension("png.tmp");
     let Ok(file) = File::create(&tmp) else {
@@ -250,4 +234,67 @@ unsafe fn save_hbitmap_to_png(hbmp: HBITMAP, out_path: &Path) -> bool {
         let _ = fs::remove_file(out_path);
     }
     fs::rename(&tmp, out_path).is_ok()
+}
+
+fn bgra_icon_to_straight_rgba(bgra: &[u8]) -> Vec<u8> {
+    let (bgra_chunks, _) = bgra.as_chunks::<4>();
+    let any_alpha = bgra_chunks.iter().any(|px| px[3] != 0);
+    let is_premultiplied = any_alpha
+        && bgra_chunks
+            .iter()
+            .all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+
+    let mut rgba = vec![0u8; bgra.len()];
+    let (rgba_chunks, _) = rgba.as_chunks_mut::<4>();
+    for (src, dst) in bgra_chunks.iter().zip(rgba_chunks.iter_mut()) {
+        let a = if any_alpha {
+            src[3]
+        } else if src[0] != 0 || src[1] != 0 || src[2] != 0 {
+            255
+        } else {
+            0
+        };
+
+        let (r, g, b) = if is_premultiplied && a > 0 && a < 255 {
+            let unpremul =
+                |c: u8| ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8;
+            (unpremul(src[2]), unpremul(src[1]), unpremul(src[0]))
+        } else if is_premultiplied && a == 0 {
+            (0, 0, 0)
+        } else {
+            (src[2], src[1], src[0])
+        };
+
+        dst[0] = r;
+        dst[1] = g;
+        dst[2] = b;
+        dst[3] = a;
+    }
+    rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpremultiplies_pargb_icon_edges_without_dark_fringe() {
+        let bgra = [0, 64, 128, 128, 255, 255, 255, 255, 0, 0, 0, 0];
+        let rgba = bgra_icon_to_straight_rgba(&bgra);
+        assert_eq!(rgba, vec![255, 128, 0, 128, 255, 255, 255, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn preserves_straight_alpha_when_channel_exceeds_alpha() {
+        let bgra = [0, 128, 255, 128, 0, 0, 0, 0];
+        let rgba = bgra_icon_to_straight_rgba(&bgra);
+        assert_eq!(rgba, vec![255, 128, 0, 128, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn treats_all_zero_alpha_bitmap_as_legacy_opaque_rgb() {
+        let bgra = [10, 20, 30, 0, 0, 0, 0, 0];
+        let rgba = bgra_icon_to_straight_rgba(&bgra);
+        assert_eq!(rgba, vec![30, 20, 10, 255, 0, 0, 0, 0]);
+    }
 }

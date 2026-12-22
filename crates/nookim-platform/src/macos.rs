@@ -1531,34 +1531,21 @@ pub(crate) fn compute_pin_toolbar_origin(
     bar_w: f64,
     bar_h: f64,
 ) -> (f64, f64, bool) {
-    const GAP: f64 = 6.0;
-    const MARGIN: f64 = 4.0;
-    let vis_max_x = vis_x + vis_w;
-    let vis_max_y = vis_y + vis_h;
-    let clamp_x = |x: f64| x.clamp(vis_x + MARGIN, (vis_max_x - bar_w - MARGIN).max(vis_x + MARGIN));
-    let clamp_y = |y: f64| y.clamp(vis_y + MARGIN, (vis_max_y - bar_h - MARGIN).max(vis_y + MARGIN));
-
-    let below_y = pin_y - GAP - bar_h;
-    if below_y >= vis_y + MARGIN {
-        return (clamp_x(pin_x + pin_w - bar_w).round(), below_y.round(), false);
-    }
-    let above_y = pin_y + pin_h + GAP;
-    if above_y + bar_h <= vis_max_y - MARGIN {
-        return (clamp_x(pin_x + pin_w - bar_w).round(), above_y.round(), false);
-    }
-    let right_x = pin_x + pin_w + GAP;
-    if right_x + bar_w <= vis_max_x - MARGIN {
-        return (right_x.round(), clamp_y(pin_y).round(), false);
-    }
-    let left_x = pin_x - GAP - bar_w;
-    if left_x >= vis_x + MARGIN {
-        return (left_x.round(), clamp_y(pin_y).round(), false);
-    }
-    (
-        clamp_x(pin_x + pin_w - bar_w - GAP).round(),
-        clamp_y(pin_y + GAP).round(),
-        true,
-    )
+    let (tx, ty, inside) = crate::capture::compute_pin_toolbar_origin_top_down(
+        pin_x,
+        -(pin_y + pin_h),
+        pin_w,
+        pin_h,
+        vis_x,
+        -(vis_y + vis_h),
+        vis_w,
+        vis_h,
+        bar_w,
+        bar_h,
+        6.0,
+        4.0,
+    );
+    (tx, -(ty + bar_h), inside)
 }
 
 struct PinToolbarJob {

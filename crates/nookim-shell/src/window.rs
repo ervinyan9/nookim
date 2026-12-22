@@ -72,6 +72,7 @@ pub(crate) enum ActiveView {
 pub(crate) enum SettingsTab {
     General,
     Hotkeys,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     MacKeymap,
     Clipboard,
     Catalog,

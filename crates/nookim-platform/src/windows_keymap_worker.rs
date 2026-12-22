@@ -17,7 +17,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -53,6 +54,7 @@ static EMERGENCY_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static LAST_HOOK_TICK: AtomicU32 = AtomicU32::new(0);
 static LAST_RAW_KEY_TICK: AtomicU32 = AtomicU32::new(0);
+static SEND_INPUT_DROP_COUNT: AtomicU32 = AtomicU32::new(0);
 static GUARD_CTX: OnceLock<Arc<GuardContext>> = OnceLock::new();
 
 struct GuardContext {
@@ -121,12 +123,20 @@ pub fn run_windows_keymap_worker(initial_excluded: Vec<String>) {
                 while !stop_flag.load(Ordering::Relaxed) {
                     let should_be_active = evaluate_and_apply_foreground(&guard_ctx, None);
 
+                    let dropped = SEND_INPUT_DROP_COUNT.swap(0, Ordering::Relaxed);
+                    if dropped > 0 {
+                        emit_status(&format!("STATUS:LOG:SendInput dropped {dropped} event(s)"));
+                    }
+
                     if WATCHDOG_ENABLED.load(Ordering::Acquire) && should_be_active {
                         let last_raw = LAST_RAW_KEY_TICK.load(Ordering::Relaxed);
                         let last_hook = LAST_HOOK_TICK.load(Ordering::Relaxed);
                         if last_raw != 0 && last_hook != 0 {
                             let delta = last_raw.wrapping_sub(last_hook) as i32;
-                            if delta > HOOK_WATCHDOG_THRESHOLD_MS {
+                            if delta > HOOK_WATCHDOG_THRESHOLD_MS
+                                && HOOK_ACTIVE.load(Ordering::Acquire)
+                                && !is_desktop_locked_or_uac()
+                            {
                                 let now = unsafe { GetTickCount() };
                                 LAST_HOOK_TICK.store(now, Ordering::Relaxed);
                                 let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
@@ -542,7 +552,7 @@ fn send_synth_events(events: &[SynthKeyEvent]) {
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wVk: ev.vk,
-                        wScan: 0,
+                        wScan: unsafe { MapVirtualKeyW(u32::from(ev.vk), MAPVK_VK_TO_VSC) } as u16,
                         dwFlags: flags,
                         time: 0,
                         dwExtraInfo: NOOKIM_INJECT_EXTRA_INFO,
@@ -552,12 +562,16 @@ fn send_synth_events(events: &[SynthKeyEvent]) {
         })
         .collect();
 
-    unsafe {
+    let sent = unsafe {
         SendInput(
             inputs.len() as u32,
             inputs.as_ptr(),
             std::mem::size_of::<INPUT>() as i32,
-        );
+        )
+    };
+    let expected = inputs.len() as u32;
+    if sent < expected {
+        SEND_INPUT_DROP_COUNT.fetch_add(expected - sent, Ordering::Relaxed);
     }
 }
 

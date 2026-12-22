@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::ptr::{copy_nonoverlapping, null_mut};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,13 +29,14 @@ use windows_sys::Win32::Devices::Display::{
 };
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BITMAPV5HEADER, BitBlt, CAPTUREBLT,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
     GetMonitorInfoW, LCS_GM_IMAGES, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromPoint,
-    ReleaseDC, SRCCOPY, SelectObject,
+    MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -43,15 +46,21 @@ use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, SW_SHOW, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    BringWindowToTop, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EnumChildWindows, EnumWindows,
+    GWL_EXSTYLE, GWLP_HWNDPARENT, GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA,
+    OBJID_WINDOW, SW_SHOW, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::capture::{
-    CapturedScreen, DetectedRect, DetectedWindow, encode_rgba_to_png,
+    CapturedScreen, DetectedRect, DetectedWindow, compute_pin_toolbar_origin_top_down,
+    encode_rgba_to_png,
 };
 use crate::windows::{is_clipboard_excluded, to_wide};
 use crate::windows_daemon::clipboard_owner_hwnd;
@@ -1120,6 +1129,343 @@ pub fn position_native_window_exact_win32(
             ShowWindow(hwnd, SW_SHOW);
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+pub fn set_native_window_opacity_win32(raw_hwnd: isize, alpha: f32) {
+    let hwnd = raw_hwnd as HWND;
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+        return;
+    }
+    let clamped = alpha.clamp(0.25, 1.0);
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let layered_bit = WS_EX_LAYERED as isize;
+        if clamped >= 0.999 {
+            if (ex_style & layered_bit) != 0 {
+                let _ = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !layered_bit);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            return;
+        }
+        if (ex_style & layered_bit) == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | layered_bit);
+        }
+        let alpha_u8 = (clamped * 255.0).round().clamp(1.0, 255.0) as u8;
+        let _ = SetLayeredWindowAttributes(hwnd, 0, alpha_u8, LWA_ALPHA);
+    }
+}
+
+pub fn nudge_native_window_win32(raw_hwnd: isize, dx: f32, dy_down: f32) {
+    let hwnd = raw_hwnd as HWND;
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+        return;
+    }
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let scale = window_dpi_scale(hwnd);
+        let pdx = (dx as f64 * scale).round() as i32;
+        let pdy = (dy_down as f64 * scale).round() as i32;
+        if pdx == 0 && pdy == 0 {
+            return;
+        }
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            rect.left + pdx,
+            rect.top + pdy,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WinPinToolbarEntry {
+    toolbar_hwnd: isize,
+    logical_w: f32,
+    logical_h: f32,
+    hook: isize,
+}
+
+fn pin_toolbars() -> &'static Mutex<HashMap<isize, WinPinToolbarEntry>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, WinPinToolbarEntry>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+unsafe fn window_dpi_scale(hwnd: HWND) -> f64 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        1.0
+    } else {
+        (dpi as f64 / 96.0).max(1.0)
+    }
+}
+
+unsafe fn configure_pin_toolbar_style(pin_hwnd: HWND, toolbar_hwnd: HWND) {
+    unsafe {
+        let ex_style = GetWindowLongPtrW(toolbar_hwnd, GWL_EXSTYLE);
+        let desired_ex = (ex_style | WS_EX_TOOLWINDOW as isize | WS_EX_NOACTIVATE as isize)
+            & !(WS_EX_APPWINDOW as isize);
+        let mut style_changed = false;
+        if desired_ex != ex_style {
+            SetWindowLongPtrW(toolbar_hwnd, GWL_EXSTYLE, desired_ex);
+            style_changed = true;
+        }
+        let desired_owner = pin_hwnd as isize;
+        if GetWindowLongPtrW(toolbar_hwnd, GWLP_HWNDPARENT) != desired_owner {
+            SetWindowLongPtrW(toolbar_hwnd, GWLP_HWNDPARENT, desired_owner);
+            style_changed = true;
+        }
+        if style_changed {
+            SetWindowPos(
+                toolbar_hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let corner_pref: u32 = DWMWCP_ROUNDSMALL as u32;
+            let _ = DwmSetWindowAttribute(
+                toolbar_hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&corner_pref as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let border_none: u32 = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                toolbar_hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                (&border_none as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+unsafe fn reposition_pin_toolbar_win32(
+    pin_hwnd: HWND,
+    toolbar_hwnd: HWND,
+    logical_w: f32,
+    logical_h: f32,
+    show_topmost: bool,
+) {
+    unsafe {
+        let mut pin_rect = RECT::default();
+        if GetWindowRect(pin_hwnd, &mut pin_rect) == 0 {
+            return;
+        }
+        let hmon = MonitorFromWindow(pin_hwnd, MONITOR_DEFAULTTONEAREST);
+        let vis = if !hmon.is_null() {
+            let mut mi: MONITORINFOEXW = std::mem::zeroed();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi.monitorInfo) != 0 {
+                mi.monitorInfo.rcWork
+            } else {
+                pin_rect
+            }
+        } else {
+            pin_rect
+        };
+        let scale = window_dpi_scale(pin_hwnd);
+        let bar_w_px = (logical_w as f64 * scale).round().max(1.0);
+        let bar_h_px = (logical_h as f64 * scale).round().max(1.0);
+        let gap_px = (6.0 * scale).round();
+        let margin_px = (4.0 * scale).round();
+        let (ox, oy, _inside) = compute_pin_toolbar_origin_top_down(
+            pin_rect.left as f64,
+            pin_rect.top as f64,
+            (pin_rect.right - pin_rect.left) as f64,
+            (pin_rect.bottom - pin_rect.top) as f64,
+            vis.left as f64,
+            vis.top as f64,
+            (vis.right - vis.left) as f64,
+            (vis.bottom - vis.top) as f64,
+            bar_w_px,
+            bar_h_px,
+            gap_px,
+            margin_px,
+        );
+        let (insert_after, flags) = if show_topmost {
+            (HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        } else {
+            (null_mut(), SWP_NOACTIVATE | SWP_NOZORDER)
+        };
+        SetWindowPos(
+            toolbar_hwnd,
+            insert_after,
+            ox as i32,
+            oy as i32,
+            bar_w_px as i32,
+            bar_h_px as i32,
+            flags,
+        );
+    }
+}
+
+unsafe extern "system" fn pin_location_event_cb(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if event != EVENT_OBJECT_LOCATIONCHANGE
+        || id_object != OBJID_WINDOW
+        || id_child != CHILDID_SELF as i32
+        || hwnd.is_null()
+    {
+        return;
+    }
+    let key = hwnd as isize;
+    let entry = pin_toolbars()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).copied());
+    let Some(entry) = entry else {
+        return;
+    };
+    let toolbar_hwnd = entry.toolbar_hwnd as HWND;
+    if unsafe { IsWindow(hwnd) == 0 || IsWindow(toolbar_hwnd) == 0 } {
+        hide_pin_toolbar_win32(key, entry.toolbar_hwnd);
+        return;
+    }
+    if unsafe { IsWindowVisible(hwnd) != 0 } {
+        unsafe {
+            reposition_pin_toolbar_win32(
+                hwnd,
+                toolbar_hwnd,
+                entry.logical_w,
+                entry.logical_h,
+                false,
+            );
+        }
+    }
+}
+
+pub fn show_pin_toolbar_win32(
+    pin_hwnd_raw: isize,
+    toolbar_hwnd_raw: isize,
+    width: f32,
+    height: f32,
+) {
+    let pin_hwnd = pin_hwnd_raw as HWND;
+    let toolbar_hwnd = toolbar_hwnd_raw as HWND;
+    if pin_hwnd.is_null()
+        || toolbar_hwnd.is_null()
+        || unsafe { IsWindow(pin_hwnd) == 0 || IsWindow(toolbar_hwnd) == 0 }
+    {
+        return;
+    }
+    unsafe {
+        configure_pin_toolbar_style(pin_hwnd, toolbar_hwnd);
+        reposition_pin_toolbar_win32(pin_hwnd, toolbar_hwnd, width, height, true);
+    }
+
+    let mut old_hook_to_drop = 0isize;
+    let mut need_hook = true;
+    if let Ok(mut map) = pin_toolbars().lock() {
+        if let Some(existing) = map.get_mut(&pin_hwnd_raw) {
+            if existing.toolbar_hwnd == toolbar_hwnd_raw && existing.hook != 0 {
+                existing.logical_w = width;
+                existing.logical_h = height;
+                need_hook = false;
+            } else {
+                old_hook_to_drop = existing.hook;
+                map.remove(&pin_hwnd_raw);
+            }
+        }
+    }
+    if old_hook_to_drop != 0 {
+        unsafe {
+            let _ = UnhookWinEvent(old_hook_to_drop as HWINEVENTHOOK);
+        }
+    }
+    if !need_hook {
+        return;
+    }
+
+    let mut pid: u32 = 0;
+    let tid = unsafe { GetWindowThreadProcessId(pin_hwnd, &mut pid) };
+    let hook = if pid != 0 && tid != 0 {
+        unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                null_mut(),
+                Some(pin_location_event_cb),
+                pid,
+                tid,
+                WINEVENT_OUTOFCONTEXT,
+            ) as isize
+        }
+    } else {
+        0
+    };
+
+    let mut replaced_hook = 0isize;
+    if let Ok(mut map) = pin_toolbars().lock() {
+        if let Some(prev) = map.insert(
+            pin_hwnd_raw,
+            WinPinToolbarEntry {
+                toolbar_hwnd: toolbar_hwnd_raw,
+                logical_w: width,
+                logical_h: height,
+                hook,
+            },
+        ) {
+            replaced_hook = prev.hook;
+        }
+    }
+    if replaced_hook != 0 {
+        unsafe {
+            let _ = UnhookWinEvent(replaced_hook as HWINEVENTHOOK);
+        }
+    }
+}
+
+pub fn hide_pin_toolbar_win32(pin_hwnd_raw: isize, toolbar_hwnd_raw: isize) {
+    let removed = pin_toolbars()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&pin_hwnd_raw));
+    if let Some(entry) = removed
+        && entry.hook != 0
+    {
+        unsafe {
+            let _ = UnhookWinEvent(entry.hook as HWINEVENTHOOK);
+        }
+    }
+    let toolbar_hwnd = toolbar_hwnd_raw as HWND;
+    if !toolbar_hwnd.is_null() && unsafe { IsWindow(toolbar_hwnd) != 0 } {
+        unsafe {
+            SetWindowPos(
+                toolbar_hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+            );
         }
     }
 }
