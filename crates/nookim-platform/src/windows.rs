@@ -1,17 +1,19 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
+use std::sync::OnceLock;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nookim_sdk::{
     PermissionItem, PermissionKind, PermissionReport, PermissionState, TargetPrivilege,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
-    POINT, RECT, SYSTEMTIME,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE,
+    HWND, LPARAM, POINT, RECT, SYSTEMTIME,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::Graphics::Dwm::{
@@ -23,42 +25,54 @@ use windows_sys::Win32::Graphics::Gdi::{
     MONITORINFOEXW, MonitorFromPoint,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
 };
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_SZ, RegCloseKey,
+    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    AttachThreadInput, CreateMutexW, GetCurrentThreadId, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_MENU,
-    VK_SHIFT, VK_V,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VK_CONTROL, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT, VK_V,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
+use windows_sys::Win32::UI::Shell::{
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GWL_EXSTYLE, GetCursorPos,
+    AllowSetForegroundWindow, BringWindowToTop, FindWindowW, GWL_EXSTYLE, GetCursorPos,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, IsWindow, PostMessageW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    HWND_TOPMOST, IsHungAppWindow, IsWindow, PostMessageW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 
-use crate::windows_daemon::{DAEMON_WINDOW_CLASS, WM_NOOKIM_WAKE};
+use crate::windows_daemon::{DAEMON_WINDOW_CLASS, clipboard_owner_hwnd, wake_message_id};
 use crate::{
     AutoPasteOutcome, FrontmostWindowSnapshot, MonitorInfo, NOOKIM_INJECT_EXTRA_INFO,
     PlatformError, PlatformHal, PlatformResult,
 };
 
 const CF_UNICODETEXT: u32 = 13;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub struct WindowsPlatformHal;
 
@@ -89,7 +103,15 @@ pub fn acquire_single_instance() -> Option<WinSingleInstanceGuard> {
             let class_w = to_wide(DAEMON_WINDOW_CLASS);
             let existing = FindWindowW(class_w.as_ptr(), null());
             if !existing.is_null() {
-                PostMessageW(existing, WM_NOOKIM_WAKE, 0, 0);
+                let mut target_pid: u32 = 0;
+                GetWindowThreadProcessId(existing, &mut target_pid);
+                if target_pid != 0 {
+                    let _ = AllowSetForegroundWindow(target_pid);
+                }
+                let wake_msg = wake_message_id();
+                if wake_msg != 0 {
+                    PostMessageW(existing, wake_msg, 0, 0);
+                }
             }
             return None;
         }
@@ -106,6 +128,15 @@ pub fn configure_floating_window(raw_hwnd: isize) {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let next_style = (ex_style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
 
         // 关闭 DWM 默认圆角裁剪与系统白边，完全交由 GPUI DirectComposition 按 12px 抗锯齿圆角精确合成
         let corner_pref: u32 = DWMWCP_DONOTROUND as u32;
@@ -156,7 +187,15 @@ pub fn show_and_focus_native_window(raw_hwnd: isize, recenter: bool) {
                 bottom: 54,
             };
             let _ = GetWindowRect(hwnd, &mut rect);
-            let win_w = (rect.right - rect.left).max(400);
+            let phys_w = (rect.right - rect.left).max(1);
+            let phys_h = (rect.bottom - rect.top).max(1);
+            let src_dpi = match GetDpiForWindow(hwnd) {
+                0 => 96u32,
+                d => d,
+            };
+            let src_scale = src_dpi as f32 / 96.0;
+            let logical_w = phys_w as f32 / src_scale;
+            let logical_h = phys_h as f32 / src_scale;
 
             let mut cursor = POINT { x: 0, y: 0 };
             let _ = GetCursorPos(&mut cursor);
@@ -165,10 +204,21 @@ pub fn show_and_focus_native_window(raw_hwnd: isize, recenter: bool) {
             let mut mon_info: MONITORINFOEXW = std::mem::zeroed();
             mon_info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
             if GetMonitorInfoW(hmon, &mut mon_info.monitorInfo) != 0 {
+                let mut dpi_x: u32 = src_dpi;
+                let mut dpi_y: u32 = src_dpi;
+                if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0
+                    || dpi_x == 0
+                {
+                    dpi_x = src_dpi;
+                }
+                let target_scale = dpi_x as f32 / 96.0;
+                let target_w = (logical_w * target_scale).round().max(400.0) as i32;
+                let target_h = (logical_h * target_scale).round().max(40.0) as i32;
+
                 let work = mon_info.monitorInfo.rcWork;
                 let work_w = work.right - work.left;
                 let work_h = work.bottom - work.top;
-                let x = work.left + (work_w - win_w) / 2;
+                let x = work.left + (work_w - target_w) / 2;
                 // 顶部约 18% 处（收起与向下展开时顶栏锚点稳定不跳动）
                 let y = work.top + (work_h as f32 * 0.18) as i32;
                 let clamped_y = y.max(work.top + 48);
@@ -177,9 +227,9 @@ pub fn show_and_focus_native_window(raw_hwnd: isize, recenter: bool) {
                     HWND_TOPMOST,
                     x,
                     clamped_y,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_SHOWWINDOW,
+                    target_w,
+                    target_h,
+                    SWP_SHOWWINDOW,
                 );
             } else {
                 ShowWindow(hwnd, SW_SHOW);
@@ -219,16 +269,18 @@ pub fn hide_native_window(raw_hwnd: isize, restore_target: Option<u64>) {
 
 unsafe fn force_foreground_window(hwnd: HWND) {
     unsafe {
-        let fg = GetForegroundWindow();
-        let cur_tid = GetCurrentThreadId();
-        let fg_tid = if fg.is_null() {
-            0
-        } else {
-            GetWindowThreadProcessId(fg, null_mut())
-        };
-
-        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = BringWindowToTop(hwnd);
+        if SetForegroundWindow(hwnd) != 0 && GetForegroundWindow() == hwnd {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_null() || IsHungAppWindow(fg) != 0 {
+            return;
+        }
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = GetWindowThreadProcessId(fg, null_mut());
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         if attached {
@@ -237,9 +289,57 @@ unsafe fn force_foreground_window(hwnd: HWND) {
     }
 }
 
-pub fn snapshot_frontmost_win32() -> FrontmostWindowSnapshot {
+unsafe fn query_process_image_name(proc_handle: HANDLE) -> Option<String> {
+    let mut name_buf = vec![0u16; 512];
+    let mut size = name_buf.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(proc_handle, 0, name_buf.as_mut_ptr(), &mut size) } != 0
+    {
+        let full = String::from_utf16_lossy(&name_buf[..size as usize]);
+        Some(
+            Path::new(&full)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(ToString::to_string)
+                .unwrap_or(full),
+        )
+    } else {
+        None
+    }
+}
+
+pub fn clipboard_owner_app_name_win32() -> Option<String> {
     unsafe {
-        let hwnd = GetForegroundWindow();
+        let owner = GetClipboardOwner();
+        if !owner.is_null() {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(owner, &mut pid);
+            if pid != 0 && pid != GetCurrentProcessId() {
+                let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if !proc_handle.is_null() {
+                    let name = query_process_image_name(proc_handle);
+                    CloseHandle(proc_handle);
+                    if let Some(app) = name {
+                        return Some(app);
+                    }
+                }
+            }
+        }
+    }
+    let front = snapshot_frontmost_win32();
+    if front.pid.is_some() && !front.app_name.is_empty() && front.app_name != "Unknown" {
+        Some(front.app_name)
+    } else {
+        None
+    }
+}
+
+pub fn snapshot_frontmost_win32() -> FrontmostWindowSnapshot {
+    let hwnd = unsafe { GetForegroundWindow() };
+    snapshot_window_by_hwnd_win32(hwnd)
+}
+
+pub(crate) fn snapshot_window_by_hwnd_win32(hwnd: HWND) -> FrontmostWindowSnapshot {
+    unsafe {
         if hwnd.is_null() {
             return FrontmostWindowSnapshot::default();
         }
@@ -254,6 +354,18 @@ pub fn snapshot_frontmost_win32() -> FrontmostWindowSnapshot {
             };
         }
 
+        let (app_name, privilege) = inspect_pid_win32(pid);
+        FrontmostWindowSnapshot {
+            app_name,
+            pid: Some(pid),
+            window_id: Some(hwnd as usize as u64),
+            privilege,
+        }
+    }
+}
+
+pub(crate) fn inspect_pid_win32(pid: u32) -> (String, TargetPrivilege) {
+    unsafe {
         let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if proc_handle.is_null() {
             let err = GetLastError();
@@ -263,47 +375,44 @@ pub fn snapshot_frontmost_win32() -> FrontmostWindowSnapshot {
             } else {
                 TargetPrivilege::Unknown
             };
-            return FrontmostWindowSnapshot {
-                app_name: if privilege == TargetPrivilege::Elevated {
-                    format!("Elevated(PID:{pid})")
-                } else {
-                    format!("PID:{pid}")
-                },
-                pid: Some(pid),
-                window_id: Some(hwnd as usize as u64),
-                privilege,
-            };
-        }
-
-        let mut name_buf = vec![0u16; 512];
-        let mut size = name_buf.len() as u32;
-        let app_name =
-            if QueryFullProcessImageNameW(proc_handle, 0, name_buf.as_mut_ptr(), &mut size) != 0 {
-                let full = String::from_utf16_lossy(&name_buf[..size as usize]);
-                Path::new(&full)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(ToString::to_string)
-                    .unwrap_or(full)
+            let app_name = if privilege == TargetPrivilege::Elevated {
+                format!("Elevated(PID:{pid})")
             } else {
                 format!("PID:{pid}")
             };
+            return (app_name, privilege);
+        }
+
+        let app_name =
+            query_process_image_name(proc_handle).unwrap_or_else(|| format!("PID:{pid}"));
 
         let mut privilege = TargetPrivilege::Standard;
         let mut token: HANDLE = null_mut();
         if OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) != 0 {
-            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-            let mut out_len: u32 = 0;
-            if GetTokenInformation(
-                token,
-                TokenElevation,
-                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-                &mut out_len,
-            ) != 0
-                && elevation.TokenIsElevated != 0
-            {
-                privilege = TargetPrivilege::Elevated;
+            match (
+                query_token_integrity_level(token),
+                current_process_integrity_level(),
+            ) {
+                (Some(target_il), Some(self_il)) => {
+                    if target_il > self_il {
+                        privilege = TargetPrivilege::Elevated;
+                    }
+                }
+                _ => {
+                    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+                    let mut out_len: u32 = 0;
+                    if GetTokenInformation(
+                        token,
+                        TokenElevation,
+                        (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                        std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                        &mut out_len,
+                    ) != 0
+                        && elevation.TokenIsElevated != 0
+                    {
+                        privilege = TargetPrivilege::Elevated;
+                    }
+                }
             }
             CloseHandle(token);
         } else if GetLastError() == ERROR_ACCESS_DENIED {
@@ -311,14 +420,65 @@ pub fn snapshot_frontmost_win32() -> FrontmostWindowSnapshot {
         }
 
         CloseHandle(proc_handle);
-
-        FrontmostWindowSnapshot {
-            app_name,
-            pid: Some(pid),
-            window_id: Some(hwnd as usize as u64),
-            privilege,
-        }
+        (app_name, privilege)
     }
+}
+
+unsafe fn query_token_integrity_level(token: HANDLE) -> Option<u32> {
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return None;
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    let buf_len = (buf.len() * std::mem::size_of::<usize>()) as u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr().cast(),
+            buf_len,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    unsafe {
+        let tml = &*(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>());
+        if tml.Label.Sid.is_null() {
+            return None;
+        }
+        let count_ptr = GetSidSubAuthorityCount(tml.Label.Sid);
+        if count_ptr.is_null() {
+            return None;
+        }
+        let count = *count_ptr as u32;
+        if count == 0 {
+            return None;
+        }
+        let rid_ptr = GetSidSubAuthority(tml.Label.Sid, count - 1);
+        if rid_ptr.is_null() {
+            return None;
+        }
+        Some(*rid_ptr)
+    }
+}
+
+fn current_process_integrity_level() -> Option<u32> {
+    static SELF_IL: OnceLock<Option<u32>> = OnceLock::new();
+    *SELF_IL.get_or_init(|| unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let il = query_token_integrity_level(token);
+        CloseHandle(token);
+        il
+    })
 }
 
 pub fn local_clock_label() -> String {
@@ -340,8 +500,6 @@ pub fn local_clock_label() -> String {
 }
 
 pub fn fetch_local_temp_short() -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let out = Command::new("curl.exe")
         .args(["-s", "--max-time", "4", "https://wttr.in/?format=%t"])
         .creation_flags(CREATE_NO_WINDOW)
@@ -363,8 +521,9 @@ pub fn clipboard_sequence_number() -> u32 {
 }
 
 fn open_clipboard_with_retry() -> PlatformResult<()> {
+    let owner = clipboard_owner_hwnd();
     for _ in 0..6 {
-        if unsafe { OpenClipboard(null_mut()) } != 0 {
+        if unsafe { OpenClipboard(owner) } != 0 {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(10));
@@ -372,6 +531,37 @@ fn open_clipboard_with_retry() -> PlatformResult<()> {
     Err(PlatformError::System(
         "OpenClipboard failed after retries".into(),
     ))
+}
+
+pub(crate) unsafe fn is_clipboard_excluded() -> bool {
+    unsafe {
+        for name in [
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "Clipboard Viewer Ignore",
+        ] {
+            let wide = to_wide(name);
+            let fmt = RegisterClipboardFormatW(wide.as_ptr());
+            if fmt != 0 && IsClipboardFormatAvailable(fmt) != 0 {
+                return true;
+            }
+        }
+        let history_wide = to_wide("CanIncludeInClipboardHistory");
+        let history_fmt = RegisterClipboardFormatW(history_wide.as_ptr());
+        if history_fmt != 0 && IsClipboardFormatAvailable(history_fmt) != 0 {
+            let hdata = GetClipboardData(history_fmt);
+            if !hdata.is_null() && GlobalSize(hdata) >= std::mem::size_of::<u32>() {
+                let ptr = GlobalLock(hdata);
+                if !ptr.is_null() {
+                    let allow = std::ptr::read_unaligned(ptr.cast::<u32>());
+                    GlobalUnlock(hdata);
+                    if allow == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 fn write_clipboard_utf16(text: &str) -> PlatformResult<()> {
@@ -391,6 +581,7 @@ fn write_clipboard_utf16(text: &str) -> PlatformResult<()> {
         }
         let ptr = GlobalLock(hmem).cast::<u16>();
         if ptr.is_null() {
+            GlobalFree(hmem);
             CloseClipboard();
             return Err(PlatformError::System("GlobalLock failed".into()));
         }
@@ -398,6 +589,7 @@ fn write_clipboard_utf16(text: &str) -> PlatformResult<()> {
         GlobalUnlock(hmem);
 
         if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+            GlobalFree(hmem);
             CloseClipboard();
             return Err(PlatformError::System("SetClipboardData failed".into()));
         }
@@ -409,6 +601,10 @@ fn write_clipboard_utf16(text: &str) -> PlatformResult<()> {
 fn read_clipboard_utf16() -> PlatformResult<Option<String>> {
     open_clipboard_with_retry()?;
     unsafe {
+        if is_clipboard_excluded() {
+            CloseClipboard();
+            return Ok(None);
+        }
         let hdata = GetClipboardData(CF_UNICODETEXT);
         if hdata.is_null() {
             CloseClipboard();
@@ -433,13 +629,21 @@ fn read_clipboard_utf16() -> PlatformResult<Option<String>> {
 
 fn send_ctrl_v_injected() -> PlatformResult<()> {
     fn key_input(vk: u16, key_up: bool) -> INPUT {
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+        let mut flags = 0u32;
+        if key_up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        if vk == VK_LWIN || vk == VK_RWIN {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
-                    dwFlags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                    wScan: scan,
+                    dwFlags: flags,
                     time: 0,
                     dwExtraInfo: NOOKIM_INJECT_EXTRA_INFO,
                 },
@@ -447,15 +651,17 @@ fn send_ctrl_v_injected() -> PlatformResult<()> {
         }
     }
 
-    // 先安全释放可能残留的修饰键，避免误触 Alt+Ctrl+V 或 Shift+Ctrl+V
-    let inputs = [
-        key_input(VK_MENU, true),
-        key_input(VK_SHIFT, true),
-        key_input(VK_CONTROL, false),
-        key_input(VK_V, false),
-        key_input(VK_V, true),
-        key_input(VK_CONTROL, true),
-    ];
+    let mut inputs = Vec::with_capacity(8);
+    for vk in [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN] {
+        let down = (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0;
+        if down {
+            inputs.push(key_input(vk, true));
+        }
+    }
+    inputs.push(key_input(VK_CONTROL, false));
+    inputs.push(key_input(VK_V, false));
+    inputs.push(key_input(VK_V, true));
+    inputs.push(key_input(VK_CONTROL, true));
 
     let sent = unsafe {
         SendInput(
@@ -471,6 +677,55 @@ fn send_ctrl_v_injected() -> PlatformResult<()> {
             "SendInput sent {sent}/{} events",
             inputs.len()
         )))
+    }
+}
+
+pub(crate) fn focus_and_send_ctrl_v(target: Option<&FrontmostWindowSnapshot>) -> AutoPasteOutcome {
+    const FALLBACK_MSG: &str = "已复制到剪贴板，可按 Ctrl+V 粘贴";
+    let snap = match target {
+        Some(s) => s.clone(),
+        None => snapshot_frontmost_win32(),
+    };
+
+    if snap.privilege == TargetPrivilege::Elevated {
+        return AutoPasteOutcome::FallbackCopied(
+            "目标为高权限窗口：已复制，请手动 Ctrl+V 粘贴".into(),
+        );
+    }
+
+    let Some(target_id) = snap.window_id else {
+        return AutoPasteOutcome::FallbackCopied(FALLBACK_MSG.into());
+    };
+    let target_hwnd = target_id as usize as HWND;
+    if target_hwnd.is_null() || unsafe { IsWindow(target_hwnd) } == 0 {
+        return AutoPasteOutcome::FallbackCopied(FALLBACK_MSG.into());
+    }
+
+    let mut focused = unsafe { GetForegroundWindow() == target_hwnd };
+    if !focused {
+        unsafe {
+            let _ = SetForegroundWindow(target_hwnd);
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            if unsafe { GetForegroundWindow() == target_hwnd } {
+                focused = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+    if !focused {
+        return AutoPasteOutcome::FallbackCopied(FALLBACK_MSG.into());
+    }
+
+    thread::sleep(Duration::from_millis(15));
+    match send_ctrl_v_injected() {
+        Ok(()) => AutoPasteOutcome::Pasted,
+        Err(_) => AutoPasteOutcome::FallbackCopied(FALLBACK_MSG.into()),
     }
 }
 
@@ -510,13 +765,15 @@ unsafe extern "system" fn enum_monitor_cb(
 }
 
 const AUTOSTART_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_APPROVED_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const AUTOSTART_VALUE_NAME: &str = "Nookim";
 
 pub fn is_autostart_enabled() -> bool {
     let subkey = to_wide(AUTOSTART_RUN_SUBKEY);
     let value_name = to_wide(AUTOSTART_VALUE_NAME);
     let mut hkey: HKEY = null_mut();
-    unsafe {
+    let exists = unsafe {
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
             subkey.as_ptr(),
@@ -528,7 +785,7 @@ pub fn is_autostart_enabled() -> bool {
             return false;
         }
         let mut data_len: u32 = 0;
-        let exists = RegQueryValueExW(
+        let ok = RegQueryValueExW(
             hkey,
             value_name.as_ptr(),
             null(),
@@ -537,7 +794,79 @@ pub fn is_autostart_enabled() -> bool {
             &mut data_len,
         ) == 0;
         RegCloseKey(hkey);
-        exists
+        ok
+    };
+    if !exists {
+        return false;
+    }
+
+    let approved_subkey = to_wide(AUTOSTART_APPROVED_SUBKEY);
+    let mut approved_key: HKEY = null_mut();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            approved_subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut approved_key,
+        ) == 0
+        {
+            let mut value_type: u32 = 0;
+            let mut buf = [0u8; 16];
+            let mut buf_len = buf.len() as u32;
+            let ok = RegQueryValueExW(
+                approved_key,
+                value_name.as_ptr(),
+                null(),
+                &mut value_type,
+                buf.as_mut_ptr(),
+                &mut buf_len,
+            ) == 0;
+            RegCloseKey(approved_key);
+            if ok && value_type == REG_BINARY && buf_len >= 1 && (buf[0] & 1) == 1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn restore_autostart_approved_if_present() {
+    let approved_subkey = to_wide(AUTOSTART_APPROVED_SUBKEY);
+    let value_name = to_wide(AUTOSTART_VALUE_NAME);
+    let mut approved_key: HKEY = null_mut();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            approved_subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut approved_key,
+        ) != 0
+        {
+            return;
+        }
+        let mut data_len: u32 = 0;
+        if RegQueryValueExW(
+            approved_key,
+            value_name.as_ptr(),
+            null(),
+            null_mut(),
+            null_mut(),
+            &mut data_len,
+        ) == 0
+        {
+            let enabled_bytes: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let _ = RegSetValueExW(
+                approved_key,
+                value_name.as_ptr(),
+                0,
+                REG_BINARY,
+                enabled_bytes.as_ptr(),
+                enabled_bytes.len() as u32,
+            );
+        }
+        RegCloseKey(approved_key);
     }
 }
 
@@ -580,6 +909,9 @@ pub fn set_autostart_enabled(enabled: bool) -> PlatformResult<()> {
         RegCloseKey(hkey);
 
         if op_res == 0 {
+            if enabled {
+                restore_autostart_approved_if_present();
+            }
             Ok(())
         } else {
             Err(PlatformError::System(format!(
@@ -643,32 +975,47 @@ impl PlatformHal for WindowsPlatformHal {
 
     fn open_external(&self, target: &str) -> PlatformResult<()> {
         let op = to_wide("open");
-        let res = if target.starts_with("shell:") {
-            // Windows UWP / MSIX 应用通过 explorer.exe shell:AppsFolder\<AUMID> 官方通路拉起
-            let explorer = to_wide("explorer.exe");
-            let arg = to_wide(target);
-            unsafe {
-                ShellExecuteW(
-                    null_mut(),
-                    op.as_ptr(),
-                    explorer.as_ptr(),
-                    arg.as_ptr(),
-                    null(),
-                    SW_SHOWNORMAL,
-                )
-            }
-        } else {
+        if target.starts_with("shell:") {
             let file = to_wide(target);
             unsafe {
-                ShellExecuteW(
-                    null_mut(),
-                    op.as_ptr(),
-                    file.as_ptr(),
-                    null(),
-                    null(),
-                    SW_SHOWNORMAL,
+                let com_ok = CoInitializeEx(
+                    None,
+                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
                 )
+                .is_ok();
+                let mut sei = SHELLEXECUTEINFOW {
+                    cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                    fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+                    lpVerb: op.as_ptr(),
+                    lpFile: file.as_ptr(),
+                    nShow: SW_SHOWNORMAL,
+                    ..Default::default()
+                };
+                let ok = ShellExecuteExW(&mut sei) != 0;
+                let last_err = if ok { 0 } else { GetLastError() };
+                if com_ok {
+                    CoUninitialize();
+                }
+                return if ok {
+                    Ok(())
+                } else {
+                    Err(PlatformError::System(format!(
+                        "ShellExecuteExW failed for '{target}' (err {last_err}, hInstApp {})",
+                        sei.hInstApp as isize
+                    )))
+                };
             }
+        }
+        let file = to_wide(target);
+        let res = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
         };
         if (res as isize) > 32 {
             Ok(())
@@ -681,8 +1028,6 @@ impl PlatformHal for WindowsPlatformHal {
     }
 
     fn spawn_detached(&self, program: &str, args: &[String]) -> PlatformResult<()> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         Command::new(program)
             .args(args)
             .creation_flags(CREATE_NO_WINDOW)
@@ -705,39 +1050,13 @@ impl PlatformHal for WindowsPlatformHal {
         target: Option<&FrontmostWindowSnapshot>,
     ) -> PlatformResult<AutoPasteOutcome> {
         write_clipboard_utf16(text)?;
-
-        let snap = match target {
-            Some(s) => s.clone(),
-            None => snapshot_frontmost_win32(),
-        };
-
-        if snap.privilege == TargetPrivilege::Elevated {
-            return Ok(AutoPasteOutcome::FallbackCopied(
-                "目标为高权限窗口：已复制，请手动 Ctrl+V 粘贴".into(),
-            ));
-        }
-
-        if let Some(target_id) = snap.window_id {
-            let hwnd = target_id as usize as HWND;
-            unsafe {
-                if !hwnd.is_null() && IsWindow(hwnd) != 0 {
-                    let _ = SetForegroundWindow(hwnd);
-                }
-            }
-        }
-
-        thread::sleep(Duration::from_millis(45));
-        match send_ctrl_v_injected() {
-            Ok(()) => Ok(AutoPasteOutcome::Pasted),
-            Err(_) => Ok(AutoPasteOutcome::FallbackCopied(
-                "已复制，请手动粘贴".into(),
-            )),
-        }
+        Ok(focus_and_send_ctrl_v(target))
     }
 
     fn run_shell_command(&self, command: &str) -> PlatformResult<(i32, String)> {
         let output = Command::new("powershell")
             .args(["-NoProfile", "-Command", command])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| PlatformError::System(e.to_string()))?;
         let code = output.status.code().unwrap_or(-1);

@@ -691,7 +691,7 @@ impl NookimWindow {
         }
 
         std::thread::spawn(move || {
-            let _ = nookim_platform::auto_paste_png_file(&path);
+            let _ = nookim_platform::auto_paste_png_file(&path, target_front.as_ref());
         });
         cx.notify();
     }

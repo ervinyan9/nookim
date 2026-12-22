@@ -1,4 +1,6 @@
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
@@ -109,11 +111,14 @@ $xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$title</text
 $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Nookim').Show($toast)
 "#;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let status = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", ps])
             .env("NOOKIM_NOTIFY_TITLE", title)
             .env("NOOKIM_NOTIFY_BODY", body)
             .env("NOOKIM_NOTIFY_SUBTITLE", subtitle.unwrap_or(""))
+            .creation_flags(CREATE_NO_WINDOW)
             .status()
             .map_err(|e| PlatformError::System(format!("failed to invoke powershell: {e}")))?;
         if status.success() {
@@ -250,6 +255,7 @@ fn handle_stream(stream: &std::os::unix::net::UnixStream) -> IpcResponse {
     dispatch_request(req)
 }
 
+#[cfg(unix)]
 fn dispatch_request(req: IpcRequest) -> IpcResponse {
     match req {
         IpcRequest::Ping => IpcResponse {

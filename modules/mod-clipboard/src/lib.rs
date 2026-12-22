@@ -259,21 +259,26 @@ impl ClipboardHandle {
                 let mut last_seq = nookim_platform::clipboard_sequence_number();
                 let mut last_text: Option<String> = None;
 
+                let source_app_name = || {
+                    nookim_platform::clipboard_owner_app_name()
+                        .unwrap_or_else(|| hal.snapshot_frontmost_window().app_name)
+                };
+
                 if handle.count() == 0 {
                     if let Ok(Some(text)) = hal.read_clipboard_text()
                         && !text.trim().is_empty()
                     {
                         last_text = Some(text.clone());
-                        let front = hal.snapshot_frontmost_window();
-                        handle.ingest_external_text(&text, &front.app_name);
+                        let source_app = source_app_name();
+                        handle.ingest_external_text(&text, &source_app);
                     } else if let Ok(Some(img)) = nookim_platform::read_clipboard_image() {
                         last_text = None;
-                        let front = hal.snapshot_frontmost_window();
+                        let source_app = source_app_name();
                         handle.ingest_external_image(
                             &img.png_bytes,
                             img.width,
                             img.height,
-                            &front.app_name,
+                            &source_app,
                         );
                     }
                     last_seq = nookim_platform::clipboard_sequence_number();
@@ -288,17 +293,17 @@ impl ClipboardHandle {
                         {
                             if last_text.as_deref() != Some(text.as_str()) {
                                 last_text = Some(text.clone());
-                                let front = hal.snapshot_frontmost_window();
-                                handle.ingest_external_text(&text, &front.app_name);
+                                let source_app = source_app_name();
+                                handle.ingest_external_text(&text, &source_app);
                             }
                         } else if let Ok(Some(img)) = nookim_platform::read_clipboard_image() {
                             last_text = None;
-                            let front = hal.snapshot_frontmost_window();
+                            let source_app = source_app_name();
                             handle.ingest_external_image(
                                 &img.png_bytes,
                                 img.width,
                                 img.height,
-                                &front.app_name,
+                                &source_app,
                             );
                         }
                     }

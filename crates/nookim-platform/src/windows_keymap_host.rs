@@ -6,6 +6,7 @@ use std::ptr::null;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -68,9 +69,29 @@ impl Drop for WorkerProcess {
         if let Some(mut stdin) = self.stdin.take() {
             let _ = writeln!(stdin, "CMD:STOP");
             let _ = stdin.flush();
+            drop(stdin);
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut exited = false;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+        if !exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
         if !self.job.is_null() {
             unsafe {
                 CloseHandle(self.job);
@@ -172,6 +193,9 @@ impl WindowsKeymapHost {
                         } else if let Some(err) = line.strip_prefix("STATUS:FAULTED:") {
                             saw_clean_or_emergency = true;
                             Some(KeymapRuntimeState::Faulted(err.to_string()))
+                        } else if let Some(msg) = line.strip_prefix("STATUS:LOG:") {
+                            eprintln!("[nookim-keymap-worker] {msg}");
+                            None
                         } else {
                             None
                         };

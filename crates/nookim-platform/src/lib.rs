@@ -315,9 +315,9 @@ impl PlatformDaemonHandle {
 
     /// 运行时热重绑剪贴板直达全局热键（macOS 默认 ⌥V）。
     pub fn rebind_clipboard_hotkey(&self, spec: Option<&HotkeySpec>) -> HotkeyStartupStatus {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let status = self.inner.rebind_clipboard_hotkey(spec);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let status = HotkeyStartupStatus {
             active_hotkey: spec.map(|s| s.display(cfg!(target_os = "macos"))),
             used_fallback: false,
@@ -376,18 +376,18 @@ pub fn start_platform_daemon(
 ) -> PlatformDaemonHandle {
     #[cfg(target_os = "windows")]
     {
-        let (rx, hotkey_status, screenshot_hotkey_status, inner) =
-            windows_daemon::start_windows_daemon(primary_hotkey, fallback_hotkey, screenshot_hotkey);
-        let clip_status = HotkeyStartupStatus {
-            active_hotkey: clipboard_hotkey.map(|s| s.display(false)),
-            used_fallback: false,
-            conflict_note: None,
-        };
+        let (rx, hotkey_status, screenshot_hotkey_status, clipboard_hotkey_status, inner) =
+            windows_daemon::start_windows_daemon(
+                primary_hotkey,
+                fallback_hotkey,
+                screenshot_hotkey,
+                clipboard_hotkey,
+            );
         PlatformDaemonHandle {
             rx: Mutex::new(rx),
             hotkey_status: Mutex::new(hotkey_status),
             screenshot_hotkey_status: Mutex::new(screenshot_hotkey_status),
-            clipboard_hotkey_status: Mutex::new(clip_status),
+            clipboard_hotkey_status: Mutex::new(clipboard_hotkey_status),
             inner,
         }
     }
@@ -489,7 +489,11 @@ pub fn read_clipboard_image() -> PlatformResult<Option<ClipboardImageData>> {
     {
         macos::read_clipboard_image_macos()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_capture::read_clipboard_image_win32()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Ok(None)
     }
@@ -521,14 +525,24 @@ pub fn copy_png_file_to_clipboard(path: &std::path::Path) -> PlatformResult<()> 
     }
 }
 
-/// 将指定本地 PNG 文件写入系统剪贴板，并在已授权辅助功能时自动触发粘贴按键。
-pub fn auto_paste_png_file(path: &std::path::Path) -> PlatformResult<AutoPasteOutcome> {
+/// 将指定本地 PNG 文件写入系统剪贴板，并在已授权辅助功能 / 目标为普通权限窗口时自动触发粘贴按键。
+pub fn auto_paste_png_file(
+    path: &std::path::Path,
+    target: Option<&FrontmostWindowSnapshot>,
+) -> PlatformResult<AutoPasteOutcome> {
     #[cfg(target_os = "macos")]
     {
+        let _ = target;
         macos::auto_paste_png_file_macos(path)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
+        copy_png_file_to_clipboard(path)?;
+        Ok(windows::focus_and_send_ctrl_v(target))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = target;
         copy_png_file_to_clipboard(path)?;
         Ok(AutoPasteOutcome::FallbackCopied(
             "已复制图片到剪贴板，可按 Ctrl+V 粘贴".into(),
@@ -688,6 +702,18 @@ pub fn clipboard_sequence_number() -> u32 {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         0
+    }
+}
+
+/// 查询当前剪贴板来源应用名称（Windows 优先经 `GetClipboardOwner` 解析，空或自身时回退前台窗口）。
+pub fn clipboard_owner_app_name() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::clipboard_owner_app_name_win32()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
     }
 }
 
