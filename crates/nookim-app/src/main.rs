@@ -5,7 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use mod_calculator::CalculatorModule;
 use mod_clipboard::ClipboardModule;
+use mod_config_sync::{ConfigSyncHandle, ConfigSyncModule};
 use mod_launcher::{LauncherModule, QuicklinkItem, WorkspaceItem};
+use mod_model_hub::{ModelHubHandle, ModelMirror};
+use mod_ocr_translate::{OcrTranslateHandle, OcrTranslateModule};
+use mod_peer_link::{PeerLinkConfig, PeerLinkHandle, PeerLinkModule, run_proxy_command_tunnel};
 use mod_proc::ProcModule;
 use mod_quick_run::QuickRunModule;
 use mod_scratchpad::{ScratchpadHandle, ScratchpadModule};
@@ -66,6 +70,18 @@ fn main() {
 
     if args.get(1).map(String::as_str) == Some("proc") {
         run_proc_cli(&args[2..]);
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("tunnel") {
+        run_tunnel_cli(&args[2..]);
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--worker")
+        && args.get(pos + 1).map(String::as_str) == Some("link")
+    {
+        run_link_worker_cli();
         return;
     }
 
@@ -212,6 +228,34 @@ fn main() {
     let snippets_module = SnippetsModule::new(snippets_handle.clone());
     let (stash_module, stash_handle) = StashModule::new(storage.clone());
 
+    let model_hub = ModelHubHandle::new(data_dir.join("models"), data_dir.join("runtime"));
+    model_hub.set_mirror(
+        ModelMirror::from_config(&config.shared.ai_model_mirror),
+        config.device.ai_custom_mirror_url.clone(),
+    );
+    let ocr_translate_handle =
+        OcrTranslateHandle::new(model_hub.clone(), config.shared.ai_idle_unload_secs);
+    let ocr_translate_module = OcrTranslateModule::new(ocr_translate_handle.clone());
+
+    let peer_link_handle = PeerLinkHandle::new(
+        storage.clone(),
+        PeerLinkConfig {
+            device_alias: config.device.device_name.clone(),
+            receive_dir: default_downloads_dir(),
+            relay_confirm_mb: config.shared.link_relay_confirm_mb,
+            custom_relay_url: config.device.link_custom_relay_url.clone(),
+            use_os_keychain: true,
+        },
+    );
+    let peer_link_module = PeerLinkModule::new(peer_link_handle.clone());
+
+    let config_sync_handle = ConfigSyncHandle::new(
+        config_dir.clone(),
+        platform.os_name(),
+        storage.clone(),
+    );
+    let config_sync_module = ConfigSyncModule::new(config_sync_handle.clone());
+
     let mut supervisor =
         ModuleSupervisor::new(storage, platform.clone(), data_dir.join("modules"));
     supervisor.register(Box::new(launcher_module));
@@ -220,6 +264,9 @@ fn main() {
     supervisor.register(Box::new(scratchpad_module));
     supervisor.register(Box::new(snippets_module));
     supervisor.register(Box::new(stash_module));
+    supervisor.register(Box::new(ocr_translate_module));
+    supervisor.register(Box::new(peer_link_module));
+    supervisor.register(Box::new(config_sync_module));
     supervisor.register(Box::new(ProcModule::new()));
     supervisor.register(Box::new(CalculatorModule::default()));
     supervisor.register(Box::new(clipboard_module));
@@ -241,6 +288,10 @@ fn main() {
         scratchpad: scratchpad_handle,
         snippets: snippets_handle,
         stash: stash_handle,
+        model_hub,
+        ocr_translate: ocr_translate_handle,
+        peer_link: peer_link_handle,
+        config_sync: config_sync_handle,
         keymap,
         config_dir,
     });
@@ -518,6 +569,92 @@ fn run_proc_cli(args: &[String]) {
             "PID {:<7} {:<28} {:<30} {:.0} MB",
             entry.pid, entry.display_name, port_label, entry.memory_mb
         );
+    }
+}
+
+fn run_tunnel_cli(args: &[String]) {
+    let mut peer: Option<String> = None;
+    let mut port: u16 = 22;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--peer" => {
+                peer = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--port" => {
+                if let Some(p) = args.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
+                    port = p;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some(peer) = peer.filter(|s| !s.trim().is_empty()) else {
+        eprintln!("用法: nookim-app tunnel --peer <设备别名或NodeId> [--port 22]");
+        std::process::exit(2);
+    };
+    let data_dir = default_data_dir();
+    let storage = ScopedStorage::open_file(&data_dir.join("nookim.db"))
+        .ok()
+        .map(Arc::new);
+    let custom_relay = ConfigService::load_or_create(data_dir.join("config"), std::env::consts::OS)
+        .ok()
+        .and_then(|c| c.device.link_custom_relay_url);
+    if let Err(err) = run_proxy_command_tunnel(&peer, port, storage, custom_relay) {
+        eprintln!("隧道连接失败: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run_link_worker_cli() {
+    let data_dir = default_data_dir();
+    let Ok(storage) = ScopedStorage::open_file(&data_dir.join("nookim.db")) else {
+        eprintln!("无法打开数据库");
+        std::process::exit(1);
+    };
+    let config = ConfigService::load_or_create(data_dir.join("config"), std::env::consts::OS).ok();
+    let handle = PeerLinkHandle::new(
+        Arc::new(storage),
+        PeerLinkConfig {
+            device_alias: config
+                .as_ref()
+                .map(|c| c.device.device_name.clone())
+                .unwrap_or_else(|| "nookim".into()),
+            receive_dir: default_downloads_dir(),
+            relay_confirm_mb: config
+                .as_ref()
+                .map(|c| c.shared.link_relay_confirm_mb)
+                .unwrap_or(20),
+            custom_relay_url: config.and_then(|c| c.device.link_custom_relay_url),
+            use_os_keychain: true,
+        },
+    );
+    if let Err(err) = handle.start_daemon() {
+        eprintln!("统一互联 Worker 启动失败: {err}");
+        std::process::exit(1);
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+fn default_downloads_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            return PathBuf::from(profile).join("Downloads").join("Nookim");
+        }
+        default_data_dir().join("downloads")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join("Downloads").join("Nookim")
+        } else {
+            default_data_dir().join("downloads")
+        }
     }
 }
 

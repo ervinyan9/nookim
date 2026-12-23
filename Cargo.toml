@@ -18,6 +18,10 @@ members = [
     "modules/mod-scratchpad",
     "modules/mod-snippets",
     "modules/mod-stash",
+    "modules/mod-model-hub",
+    "modules/mod-ocr-translate",
+    "modules/mod-peer-link",
+    "modules/mod-config-sync",
 ]
 
 [workspace.package]
@@ -42,6 +46,10 @@ mod-ssh = { path = "modules/mod-ssh" }
 mod-scratchpad = { path = "modules/mod-scratchpad" }
 mod-snippets = { path = "modules/mod-snippets" }
 mod-stash = { path = "modules/mod-stash" }
+mod-model-hub = { path = "modules/mod-model-hub" }
+mod-ocr-translate = { path = "modules/mod-ocr-translate" }
+mod-peer-link = { path = "modules/mod-peer-link" }
+mod-config-sync = { path = "modules/mod-config-sync" }
 
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit"] }
@@ -52,6 +60,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 ureq = { version = "3", default-features = false, features = ["native-tls", "json"] }
+sha2 = "0.10"
+blake3 = "1.8"
+chacha20poly1305 = "0.10"
+base64 = "0.23"
+rand = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync"] }
+iroh = "1.7"
+netdev = "0.48"
+sysproxy = "0.3"
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic", "ndarray"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # 开发构建也对依赖与像素处理热路径开启优化：截屏解码、PNG 编码、钉图与剪贴板图片在 debug 下可快 10~100 倍
 [profile.dev]

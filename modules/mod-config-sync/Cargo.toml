@@ -1,0 +1,18 @@
+[package]
+name = "mod-config-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+chacha20poly1305.workspace = true
+nookim-kernel.workspace = true
+nookim-platform.workspace = true
+nookim-sdk.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true

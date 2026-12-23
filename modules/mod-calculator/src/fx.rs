@@ -265,6 +265,11 @@ fn spawn_refresh_if_needed() {
 fn fetch_live_rates() -> Option<FxRates> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(HTTP_TIMEOUT))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .build(),
+        )
         .build();
     let agent: ureq::Agent = config.into();
     let body: serde_json::Value = agent

@@ -51,6 +51,11 @@ pub(crate) fn parse_open_meteo_temp_short(json: &str) -> Option<String> {
 fn fetch_json_body(url: &str) -> Option<String> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(HTTP_TIMEOUT))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .build(),
+        )
         .build();
     let agent = ureq::Agent::new_with_config(config);
     let mut resp = agent.get(url).call().ok()?;

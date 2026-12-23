@@ -443,7 +443,57 @@ impl NookimWindow {
                                 )
                             })
                             .when_some(pin_path, |row, path| {
+                                let ocr_path = path.clone();
+                                let tr_path = path.clone();
                                 row.child(
+                                    gpui::div()
+                                        .id("clip-btn-ocr-image")
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(px(5.0))
+                                        .bg(t.keycap_bg)
+                                        .border_1()
+                                        .border_color(t.keycap_border)
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_primary)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Ok(bytes) = std::fs::read(&ocr_path) {
+                                                this.switch_view(
+                                                    crate::window::ActiveView::OcrTranslate,
+                                                    window,
+                                                    cx,
+                                                );
+                                                this.run_ocr_on_png(bytes, false, cx);
+                                            }
+                                        }))
+                                        .child("识字"),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .id("clip-btn-tr-image")
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(px(5.0))
+                                        .bg(t.keycap_bg)
+                                        .border_1()
+                                        .border_color(t.keycap_border)
+                                        .text_size(px(11.0))
+                                        .text_color(t.accent_metallic)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Ok(bytes) = std::fs::read(&tr_path) {
+                                                this.switch_view(
+                                                    crate::window::ActiveView::OcrTranslate,
+                                                    window,
+                                                    cx,
+                                                );
+                                                this.run_ocr_on_png(bytes, true, cx);
+                                            }
+                                        }))
+                                        .child("翻译"),
+                                )
+                                .child(
                                     gpui::div()
                                         .id("clip-btn-pin-image")
                                         .px(px(7.0))

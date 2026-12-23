@@ -9,7 +9,11 @@ gpui.workspace = true
 gpui_platform.workspace = true
 image = { version = "0.25", default-features = false }
 mod-clipboard.workspace = true
+mod-config-sync.workspace = true
 mod-launcher.workspace = true
+mod-model-hub.workspace = true
+mod-ocr-translate.workspace = true
+mod-peer-link.workspace = true
 mod-scratchpad.workspace = true
 mod-snippets.workspace = true
 mod-ssh.workspace = true

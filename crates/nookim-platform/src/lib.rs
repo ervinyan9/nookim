@@ -514,6 +514,9 @@ pub(crate) trait PlatformParity {
         raw_window_id: isize,
         paths: &[std::path::PathBuf],
     ) -> PlatformResult<()>;
+    fn save_secret(account: &str, secret: &[u8]) -> PlatformResult<()>;
+    fn load_secret(account: &str) -> PlatformResult<Option<Vec<u8>>>;
+    fn delete_secret(account: &str) -> PlatformResult<()>;
 }
 
 /// 捕获鼠标当前所在显示器的完整物理画面（用于 M4 截屏冻结底图）。
@@ -702,6 +705,18 @@ pub fn start_native_file_drag(
     paths: &[std::path::PathBuf],
 ) -> PlatformResult<()> {
     ActivePlatform::start_native_file_drag(raw_window_id, paths)
+}
+
+pub fn save_secret(account: &str, secret: &[u8]) -> PlatformResult<()> {
+    ActivePlatform::save_secret(account, secret)
+}
+
+pub fn load_secret(account: &str) -> PlatformResult<Option<Vec<u8>>> {
+    ActivePlatform::load_secret(account)
+}
+
+pub fn delete_secret(account: &str) -> PlatformResult<()> {
+    ActivePlatform::delete_secret(account)
 }
 
 /// 跨平台系统底层抽象（macOS / Windows 条件编译实现）。

@@ -56,6 +56,22 @@ pub struct SharedConfig {
     pub clipboard_excluded_apps: Vec<String>,
     #[serde(default)]
     pub window_gap_px: u32,
+    #[serde(default = "default_ai_mirror")]
+    pub ai_model_mirror: String,
+    #[serde(default = "default_ai_translate_tier")]
+    pub ai_translate_tier: String,
+    #[serde(default = "default_ai_idle_unload_secs")]
+    pub ai_idle_unload_secs: u64,
+    #[serde(default = "default_true")]
+    pub link_auto_accept_trusted: bool,
+    #[serde(default = "default_link_relay_confirm_mb")]
+    pub link_relay_confirm_mb: u64,
+    #[serde(default = "default_allowed_tunnel_ports")]
+    pub link_allowed_tunnel_ports: Vec<u16>,
+    #[serde(default)]
+    pub sync_auto_enabled: bool,
+    #[serde(default)]
+    pub sync_include_platform_same_os: bool,
     pub workspaces: Vec<LogicalWorkspace>,
     pub quicklinks: Vec<Quicklink>,
     pub favorites: Vec<String>,
@@ -63,6 +79,26 @@ pub struct SharedConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ai_mirror() -> String {
+    "modelscope".into()
+}
+
+fn default_ai_translate_tier() -> String {
+    "hy-mt3-1.8b-q4_k_m".into()
+}
+
+fn default_ai_idle_unload_secs() -> u64 {
+    180
+}
+
+fn default_link_relay_confirm_mb() -> u64 {
+    20
+}
+
+fn default_allowed_tunnel_ports() -> Vec<u16> {
+    vec![22]
 }
 
 fn default_clipboard_excluded() -> Vec<String> {
@@ -83,6 +119,14 @@ impl Default for SharedConfig {
             clipboard_smart_suggest: true,
             clipboard_excluded_apps: default_clipboard_excluded(),
             window_gap_px: 0,
+            ai_model_mirror: default_ai_mirror(),
+            ai_translate_tier: default_ai_translate_tier(),
+            ai_idle_unload_secs: default_ai_idle_unload_secs(),
+            link_auto_accept_trusted: true,
+            link_relay_confirm_mb: default_link_relay_confirm_mb(),
+            link_allowed_tunnel_ports: default_allowed_tunnel_ports(),
+            sync_auto_enabled: false,
+            sync_include_platform_same_os: false,
             workspaces: Vec::new(),
             quicklinks: vec![
                 Quicklink {
@@ -156,6 +200,14 @@ pub struct DeviceConfig {
     pub workspace_paths: BTreeMap<String, String>,
     /// 当主热键（如 Alt+Space）被旧工具临时占用时的本机备用热键
     pub fallback_launcher_hotkey: Option<String>,
+    #[serde(default)]
+    pub ai_custom_mirror_url: Option<String>,
+    #[serde(default)]
+    pub link_custom_relay_url: Option<String>,
+    #[serde(default)]
+    pub sync_mailbox_dir: Option<String>,
+    #[serde(default)]
+    pub sync_mailbox_url: Option<String>,
 }
 
 impl Default for DeviceConfig {
@@ -168,6 +220,10 @@ impl Default for DeviceConfig {
             device_name: host,
             workspace_paths: BTreeMap::new(),
             fallback_launcher_hotkey: Some("Ctrl+Alt+Space".into()),
+            ai_custom_mirror_url: None,
+            link_custom_relay_url: None,
+            sync_mailbox_dir: None,
+            sync_mailbox_url: None,
         }
     }
 }

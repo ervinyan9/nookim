@@ -16,7 +16,11 @@ use mod_clipboard::smart::{
     parse_unix_timestamp,
 };
 use mod_clipboard::store::ClipboardRecord;
+use mod_config_sync::ConfigSyncHandle;
 use mod_launcher::{LauncherHandle, QuicklinkItem, WorkspaceItem};
+use mod_model_hub::{ModelAssetId, ModelHubHandle, ModelMirror};
+use mod_ocr_translate::OcrTranslateHandle;
+use mod_peer_link::PeerLinkHandle;
 use mod_scratchpad::ScratchpadHandle;
 use mod_snippets::{SnippetItem, SnippetsHandle};
 use mod_ssh::SshHandle;
@@ -41,6 +45,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::assets::{NookimAssets, resolve_icon_path};
 use crate::capture_overlay::open_capture_overlay;
 use crate::motion::NookimMotion;
+use crate::ocr_translate_view::{OcrTranslateViewState, drain_shell_image_requests};
 use crate::snippets_view::SnippetEditorDraft;
 use crate::theme::{NookimTheme, ThemeMode};
 
@@ -56,6 +61,8 @@ const CLIPBOARD_HEIGHT: f32 = 420.0;
 const SCRATCHPAD_HEIGHT: f32 = 460.0;
 const SNIPPETS_HEIGHT: f32 = 420.0;
 const STASH_HEIGHT: f32 = 420.0;
+const OCR_TRANSLATE_HEIGHT: f32 = 450.0;
+const PEER_LINK_HEIGHT: f32 = 440.0;
 
 pub struct ShellRuntime {
     pub supervisor: Arc<Mutex<ModuleSupervisor>>,
@@ -71,6 +78,10 @@ pub struct ShellRuntime {
     pub scratchpad: ScratchpadHandle,
     pub snippets: SnippetsHandle,
     pub stash: StashHandle,
+    pub model_hub: ModelHubHandle,
+    pub ocr_translate: OcrTranslateHandle,
+    pub peer_link: PeerLinkHandle,
+    pub config_sync: ConfigSyncHandle,
     pub keymap: Arc<KeymapHostHandle>,
     pub config_dir: PathBuf,
 }
@@ -82,6 +93,8 @@ pub(crate) enum ActiveView {
     Scratchpad,
     Snippets,
     Stash,
+    OcrTranslate,
+    PeerLink,
     Settings,
 }
 
@@ -92,6 +105,7 @@ pub(crate) enum SettingsTab {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     MacKeymap,
     Clipboard,
+    LocalAi,
     Catalog,
     Sync,
     Modules,
@@ -106,6 +120,7 @@ impl SettingsTab {
                 Self::Hotkeys,
                 Self::MacKeymap,
                 Self::Clipboard,
+                Self::LocalAi,
                 Self::Catalog,
                 Self::Sync,
                 Self::Modules,
@@ -117,6 +132,7 @@ impl SettingsTab {
                 Self::General,
                 Self::Hotkeys,
                 Self::Clipboard,
+                Self::LocalAi,
                 Self::Catalog,
                 Self::Sync,
                 Self::Modules,
@@ -130,6 +146,7 @@ impl SettingsTab {
             Self::Hotkeys => "快捷键",
             Self::MacKeymap => "Mac 键位",
             Self::Clipboard => "剪贴板",
+            Self::LocalAi => "本地 AI",
             Self::Catalog => "目录与网址",
             Self::Sync => "设备与同步",
             Self::Modules => "模块与诊断",
@@ -142,6 +159,7 @@ impl SettingsTab {
             Self::Hotkeys => "icons/command.svg",
             Self::MacKeymap => "icons/keyboard.svg",
             Self::Clipboard => "icons/clipboard.svg",
+            Self::LocalAi => "icons/sparkles.svg",
             Self::Catalog => "icons/folder.svg",
             Self::Sync => "icons/laptop.svg",
             Self::Modules => "icons/sliders.svg",
@@ -200,6 +218,7 @@ pub struct NookimWindow {
     pub(crate) snippet_draft: Option<SnippetEditorDraft>,
     pub(crate) stash_items: Vec<StashItem>,
     pub(crate) stash_selected: usize,
+    pub(crate) ocr_state: OcrTranslateViewState,
     pub(crate) modules: Vec<ModuleSnapshot>,
     selected: usize,
     action_menu_open: bool,
@@ -312,6 +331,7 @@ impl NookimWindow {
             snippet_draft: None,
             stash_items: Vec::new(),
             stash_selected: 0,
+            ocr_state: OcrTranslateViewState::default(),
             modules: Vec::new(),
             selected: 0,
             action_menu_open: false,
@@ -349,6 +369,13 @@ impl NookimWindow {
                 let keep_going = weak_view.update_in(cx, |this, window, cx| {
                     while let Some(event) = this.runtime.daemon.try_recv() {
                         this.handle_platform_event(event, window, cx);
+                    }
+                    let img_reqs = drain_shell_image_requests();
+                    if let Some(req) = img_reqs.into_iter().last() {
+                        let was_hidden = !this.is_visible;
+                        this.switch_view(ActiveView::OcrTranslate, window, cx);
+                        this.show_window(was_hidden, window, cx);
+                        this.run_ocr_on_png(req.png_bytes, req.auto_translate, cx);
                     }
                     let ver = this.runtime.launcher.catalog_version();
                     if ver != this.last_catalog_version {
@@ -408,6 +435,8 @@ impl NookimWindow {
             ActiveView::Scratchpad => SCRATCHPAD_HEIGHT,
             ActiveView::Snippets => SNIPPETS_HEIGHT,
             ActiveView::Stash => STASH_HEIGHT,
+            ActiveView::OcrTranslate => OCR_TRANSLATE_HEIGHT,
+            ActiveView::PeerLink => PEER_LINK_HEIGHT,
             ActiveView::Launcher => {
                 let visible_rows = self.hits.len().clamp(1, 7) as f32;
                 let base = COLLAPSED_HEIGHT
@@ -1358,6 +1387,46 @@ impl NookimWindow {
         cx.notify();
     }
 
+    pub(crate) fn set_ai_model_mirror(&mut self, mirror: ModelMirror, cx: &mut Context<Self>) {
+        let custom = self
+            .runtime
+            .config
+            .lock()
+            .ok()
+            .and_then(|c| c.device.ai_custom_mirror_url.clone());
+        self.runtime.model_hub.set_mirror(mirror, custom);
+        if let Ok(mut cfg) = self.runtime.config.lock() {
+            cfg.shared.ai_model_mirror = mirror.as_config_str().into();
+            let _ = cfg.save_all();
+        }
+        self.status_hint = Some(format!("已切换模型下载源：{}", mirror.label()));
+        cx.notify();
+    }
+
+    pub(crate) fn set_ai_idle_unload_secs(&mut self, secs: u64, cx: &mut Context<Self>) {
+        self.runtime.ocr_translate.set_idle_unload_secs(secs);
+        if let Ok(mut cfg) = self.runtime.config.lock() {
+            cfg.shared.ai_idle_unload_secs = secs;
+            let _ = cfg.save_all();
+        }
+        self.status_hint = Some(format!("翻译引擎空闲回收：{} 分钟", secs / 60));
+        cx.notify();
+    }
+
+    pub(crate) fn set_ai_translate_tier(&mut self, tier: ModelAssetId, cx: &mut Context<Self>) {
+        self.runtime.ocr_translate.set_translate_tier(tier);
+        let key = match tier {
+            ModelAssetId::HyMt2Light2Bit => "hy-mt2-1.8b-2bit",
+            _ => "hy-mt3-1.8b-q4_k_m",
+        };
+        if let Ok(mut cfg) = self.runtime.config.lock() {
+            cfg.shared.ai_translate_tier = key.into();
+            let _ = cfg.save_all();
+        }
+        self.status_hint = Some(format!("已切换翻译模型：{}", tier.display_name()));
+        cx.notify();
+    }
+
     pub(crate) fn toggle_module(
         &mut self,
         module_id: &'static str,
@@ -1590,6 +1659,14 @@ impl NookimWindow {
             return;
         }
 
+        let translate_seed = self
+            .query
+            .trim()
+            .strip_prefix("tr ")
+            .or_else(|| self.query.trim().strip_prefix("翻译 "))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let outcome = if let Ok(mut sup) = self.runtime.supervisor.lock() {
             sup.execute(module_id, action_id, payload)
         } else {
@@ -1604,6 +1681,19 @@ impl NookimWindow {
                     "scratchpad.main" => self.switch_view(ActiveView::Scratchpad, window, cx),
                     "snippets.main" => self.switch_view(ActiveView::Snippets, window, cx),
                     "stash.main" => self.switch_view(ActiveView::Stash, window, cx),
+                    "ocr_translate.main" => {
+                        self.switch_view(ActiveView::OcrTranslate, window, cx);
+                        if action_id == "translate_open"
+                            && let Some(txt) = translate_seed
+                        {
+                            self.run_translate_text(txt, cx);
+                        }
+                    }
+                    "peer_link.main" => self.switch_view(ActiveView::PeerLink, window, cx),
+                    "sync_overview" => {
+                        self.settings_tab = SettingsTab::Sync;
+                        self.switch_view(ActiveView::Settings, window, cx);
+                    }
                     _ => {}
                 }
             }
@@ -2284,7 +2374,7 @@ impl NookimWindow {
                         cx.notify();
                     }
                 }
-                ActiveView::Scratchpad | ActiveView::Settings => {}
+                ActiveView::Scratchpad | ActiveView::OcrTranslate | ActiveView::PeerLink | ActiveView::Settings => {}
             },
             "up" => match self.active_view {
                 ActiveView::Launcher => {
@@ -2317,7 +2407,7 @@ impl NookimWindow {
                         cx.notify();
                     }
                 }
-                ActiveView::Scratchpad | ActiveView::Settings => {}
+                ActiveView::Scratchpad | ActiveView::OcrTranslate | ActiveView::PeerLink | ActiveView::Settings => {}
             },
             "enter" => match self.active_view {
                 ActiveView::Launcher => {
@@ -2358,7 +2448,16 @@ impl NookimWindow {
                         self.handle_empty_subview_return(window, cx);
                     }
                 }
-                ActiveView::Scratchpad | ActiveView::Settings => {
+                ActiveView::OcrTranslate => {
+                    if !self.query.trim().is_empty() {
+                        let txt = std::mem::take(&mut self.query);
+                        window.notify_text_input_changed(&self.focus_handle);
+                        self.run_translate_text(txt, cx);
+                    } else if self.query.is_empty() {
+                        self.handle_empty_subview_return(window, cx);
+                    }
+                }
+                ActiveView::Scratchpad | ActiveView::PeerLink | ActiveView::Settings => {
                     if self.query.is_empty() {
                         self.handle_empty_subview_return(window, cx);
                     }
@@ -2804,6 +2903,8 @@ impl Render for NookimWindow {
                     format!("常用语 · {} 条模板", self.snippet_items.len())
                 }
                 ActiveView::Stash => format!("暂存格 · {} 项", self.stash_items.len()),
+                ActiveView::OcrTranslate => "本地识字与翻译 · 100% 离线推理".into(),
+                ActiveView::PeerLink => "隔空传送与统一互联 · iroh 1.7".into(),
                 _ => format!("设置 · 已启用 {active_mod_count}/{} 模块", self.modules.len()),
             })
             .into();
@@ -2874,6 +2975,8 @@ impl Render for NookimWindow {
                 ActiveView::Scratchpad => "草稿纸（直接输入编辑正文）",
                 ActiveView::Snippets => "筛选常用语…",
                 ActiveView::Stash => "筛选暂存格…",
+                ActiveView::OcrTranslate => "输入待翻译文本并回车…",
+                ActiveView::PeerLink => "隔空传送与互联",
                 ActiveView::Launcher => "搜索…",
             }
         };
@@ -3069,6 +3172,8 @@ impl Render for NookimWindow {
                         ActiveView::Scratchpad => self.render_scratchpad_stage(cx),
                         ActiveView::Snippets => self.render_snippets_stage(cx),
                         ActiveView::Stash => self.render_stash_stage(cx),
+                        ActiveView::OcrTranslate => self.render_ocr_translate_stage(cx),
+                        ActiveView::PeerLink => self.render_peer_link_stage(cx),
                         ActiveView::Launcher => self.render_launcher_stage(cx).into_any_element(),
                     })
                     .with_animation(

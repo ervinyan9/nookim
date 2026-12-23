@@ -1392,4 +1392,139 @@ impl crate::PlatformParity for WindowsPlatformHal {
     ) -> PlatformResult<()> {
         start_native_file_drag_win32(raw_window_id, paths)
     }
+
+    fn save_secret(account: &str, secret: &[u8]) -> PlatformResult<()> {
+        save_secret_dpapi(account, secret)
+    }
+
+    fn load_secret(account: &str) -> PlatformResult<Option<Vec<u8>>> {
+        load_secret_dpapi(account)
+    }
+
+    fn delete_secret(account: &str) -> PlatformResult<()> {
+        delete_secret_dpapi(account)
+    }
+}
+
+fn secret_dpapi_path(account: &str) -> PlatformResult<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
+        .ok_or_else(|| PlatformError::System("无法定位本机密钥存储目录".into()))?;
+    let safe: String = account
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        return Err(PlatformError::System("密钥账户名不能为空".into()));
+    }
+    Ok(base.join("Nookim").join("secrets").join(format!("{safe}.dpapi")))
+}
+
+fn save_secret_dpapi(account: &str, secret: &[u8]) -> PlatformResult<()> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptProtectData};
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    let path = secret_dpapi_path(account)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| PlatformError::System(format!("创建密钥目录失败: {e}")))?;
+    }
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: secret.len() as u32,
+        pbData: secret.as_ptr().cast_mut(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            null(),
+            null(),
+            null(),
+            null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err(PlatformError::System("DPAPI 加密写入失败".into()));
+    }
+    let encrypted = unsafe {
+        std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
+    };
+    unsafe {
+        LocalFree(out_blob.pbData.cast());
+    }
+    let tmp = path.with_extension("dpapi.tmp");
+    std::fs::write(&tmp, &encrypted)
+        .map_err(|e| PlatformError::System(format!("写入密钥临时文件失败: {e}")))?;
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| PlatformError::System(format!("提交密钥文件失败: {e}")))
+}
+
+fn load_secret_dpapi(account: &str) -> PlatformResult<Option<Vec<u8>>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData};
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    let path = secret_dpapi_path(account)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let encrypted = std::fs::read(&path)
+        .map_err(|e| PlatformError::System(format!("读取密钥文件失败: {e}")))?;
+    if encrypted.is_empty() {
+        return Ok(None);
+    }
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: encrypted.len() as u32,
+        pbData: encrypted.as_ptr().cast_mut(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            null_mut(),
+            null(),
+            null(),
+            null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err(PlatformError::System("DPAPI 解密读取失败".into()));
+    }
+    let plain = unsafe {
+        std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
+    };
+    unsafe {
+        LocalFree(out_blob.pbData.cast());
+    }
+    Ok(Some(plain))
+}
+
+fn delete_secret_dpapi(account: &str) -> PlatformResult<()> {
+    let path = secret_dpapi_path(account)?;
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|e| PlatformError::System(format!("删除密钥文件失败: {e}")))?;
+    }
+    Ok(())
 }

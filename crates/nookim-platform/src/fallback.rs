@@ -164,4 +164,16 @@ impl crate::PlatformParity for FallbackPlatformHal {
     ) -> PlatformResult<()> {
         Err(PlatformError::Unsupported("unsupported platform".into()))
     }
+
+    fn save_secret(_account: &str, _secret: &[u8]) -> PlatformResult<()> {
+        Err(PlatformError::Unsupported("unsupported platform".into()))
+    }
+
+    fn load_secret(_account: &str) -> PlatformResult<Option<Vec<u8>>> {
+        Err(PlatformError::Unsupported("unsupported platform".into()))
+    }
+
+    fn delete_secret(_account: &str) -> PlatformResult<()> {
+        Err(PlatformError::Unsupported("unsupported platform".into()))
+    }
 }

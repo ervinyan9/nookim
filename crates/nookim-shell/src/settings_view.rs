@@ -2,6 +2,7 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, svg,
 };
+use mod_model_hub::{AssetStatus, ModelAssetId, ModelMirror};
 use mod_ssh::available_terminal_options;
 use mod_window_mgr::WindowSnapAction;
 use nookim_kernel::{
@@ -87,6 +88,7 @@ impl NookimWindow {
             SettingsTab::Hotkeys => self.render_settings_hotkeys(cx),
             SettingsTab::MacKeymap => self.render_settings_mac_keymap(cx),
             SettingsTab::Clipboard => self.render_settings_clipboard(cx),
+            SettingsTab::LocalAi => self.render_settings_local_ai(cx),
             SettingsTab::Catalog => self.render_settings_catalog(cx),
             SettingsTab::Sync => self.render_settings_sync(cx),
             SettingsTab::Modules => self.render_settings_modules_and_diag(cx),
@@ -1236,6 +1238,270 @@ impl NookimWindow {
             .into_any_element()
     }
 
+    fn render_settings_local_ai(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let (mirror, custom_url) = self.runtime.model_hub.current_mirror();
+        let idle_secs = self
+            .runtime
+            .config
+            .lock()
+            .map(|c| c.shared.ai_idle_unload_secs)
+            .unwrap_or(180);
+        let cur_tier = self.runtime.ocr_translate.translate_tier();
+        let llama_ok = self.runtime.model_hub.find_llama_server().is_some();
+        let ort_ok = self.runtime.model_hub.find_onnxruntime_dylib().is_some();
+
+        let mirror_seg = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .children(
+                [
+                    ModelMirror::ModelScope,
+                    ModelMirror::HuggingFace,
+                    ModelMirror::Custom,
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let active = mirror == m;
+                    div()
+                        .id(("ai-mirror", i))
+                        .px(px(8.0))
+                        .py(px(3.5))
+                        .rounded(px(5.0))
+                        .bg(if active {
+                            t.selected_bg
+                        } else {
+                            t.keycap_bg
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            t.selected_border
+                        } else {
+                            t.keycap_border
+                        })
+                        .text_size(px(11.0))
+                        .text_color(if active {
+                            t.text_primary
+                        } else {
+                            t.text_muted
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_ai_model_mirror(m, cx);
+                        }))
+                        .child(match m {
+                            ModelMirror::ModelScope => "ModelScope",
+                            ModelMirror::HuggingFace => "HuggingFace",
+                            ModelMirror::Custom => "自定义",
+                        })
+                }),
+            )
+            .into_any_element();
+
+        let idle_seg = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .children([120u64, 180, 300].into_iter().enumerate().map(|(i, s)| {
+                let active = idle_secs == s;
+                div()
+                    .id(("ai-idle", i))
+                    .px(px(8.0))
+                    .py(px(3.5))
+                    .rounded(px(5.0))
+                    .bg(if active {
+                        t.selected_bg
+                    } else {
+                        t.keycap_bg
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        t.selected_border
+                    } else {
+                        t.keycap_border
+                    })
+                    .text_size(px(11.0))
+                    .text_color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_ai_idle_unload_secs(s, cx);
+                    }))
+                    .child(format!("{} 分钟", s / 60))
+            }))
+            .into_any_element();
+
+        let tier_seg = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .children(
+                [ModelAssetId::HyMt3Q4Km, ModelAssetId::HyMt2Light2Bit]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, tier)| {
+                        let active = cur_tier == tier;
+                        div()
+                            .id(("ai-tier", i))
+                            .px(px(8.0))
+                            .py(px(3.5))
+                            .rounded(px(5.0))
+                            .bg(if active {
+                                t.selected_bg
+                            } else {
+                                t.keycap_bg
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                t.selected_border
+                            } else {
+                                t.keycap_border
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if active {
+                                t.text_primary
+                            } else {
+                                t.text_muted
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_ai_translate_tier(tier, cx);
+                            }))
+                            .child(match tier {
+                                ModelAssetId::HyMt2Light2Bit => "Hy-MT2 轻量",
+                                _ => "Hy-MT3 推荐",
+                            })
+                    }),
+            )
+            .into_any_element();
+
+        let asset_rows: Vec<AnyElement> = [
+            ModelAssetId::PpOcrV5Mobile,
+            ModelAssetId::HyMt3Q4Km,
+            ModelAssetId::HyMt2Light2Bit,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, id)| {
+            let status = self.runtime.model_hub.asset_status(id);
+            let (desc, btn_label, is_dl, can_del) = match &status {
+                AssetStatus::NotDownloaded => (
+                    format!("未下载 · 约 {} · 首次使用时自动后台下载", id.size_label()),
+                    "立即下载",
+                    false,
+                    false,
+                ),
+                AssetStatus::Downloading(p) => (
+                    format!(
+                        "下载中 {:.0}% · {:.1} MB/s · {}",
+                        p.fraction() * 100.0,
+                        p.speed_bps as f64 / (1024.0 * 1024.0),
+                        p.source_label
+                    ),
+                    "取消",
+                    true,
+                    false,
+                ),
+                AssetStatus::Verifying => ("正在校验 SHA256…".into(), "取消", true, false),
+                AssetStatus::Ready => (
+                    format!("已就绪（{}）· 校验通过", id.size_label()),
+                    "已就绪",
+                    false,
+                    true,
+                ),
+                AssetStatus::Failed(e) => (format!("失败：{e}"), "重试", false, false),
+            };
+            let mut ctrl = div().flex().items_center().gap(px(5.0));
+            if !matches!(status, AssetStatus::Ready) {
+                ctrl = ctrl.child(self.render_pill_button(
+                    ("ai-dl", idx),
+                    btn_label,
+                    false,
+                    move |this, _, _, cx| {
+                        if is_dl {
+                            this.runtime.model_hub.cancel_download(id);
+                        } else {
+                            this.runtime.model_hub.start_download_async(id);
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            if can_del {
+                ctrl = ctrl.child(self.render_pill_button(
+                    ("ai-del", idx),
+                    "删除缓存",
+                    true,
+                    move |this, _, _, cx| {
+                        let _ = this.runtime.model_hub.delete_asset(id);
+                        this.status_hint = Some(format!("已清理 {} 缓存", id.display_name()));
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            self.render_setting_row(id.display_name(), desc, ctrl.into_any_element())
+        })
+        .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(self.render_page_header(
+                "本地 AI",
+                "模型绝不打进安装包；首次使用自动从镜像源断点续传并校验 SHA256，全本地离线推理",
+            ))
+            .child(self.render_grouped_card(vec![
+                self.render_setting_row(
+                    "模型下载源",
+                    custom_url
+                        .map(|u| format!("当前自定义：{u}"))
+                        .unwrap_or_else(|| format!("当前：{}", mirror.label())),
+                    mirror_seg,
+                ),
+                self.render_setting_row(
+                    "翻译模型档位",
+                    "Hy-MT3 质量更优（1.29 GB）；轻量档适合小内存设备",
+                    tier_seg,
+                ),
+                self.render_setting_row(
+                    "空闲自动回收",
+                    "无翻译请求后自动退出 llama-server 释放内存/显存",
+                    idle_seg,
+                ),
+            ]))
+            .child(self.render_group_label("外置模型与运行时状态"))
+            .child(self.render_grouped_card(asset_rows))
+            .child(self.render_grouped_card(vec![
+                self.render_setting_row(
+                    "ONNXRuntime 动态库",
+                    if ort_ok {
+                        "已检测到本机 libonnxruntime / onnxruntime.dll"
+                    } else {
+                        "未检测到（可配置 ORT_DYLIB_PATH 或放入数据目录 runtime/）"
+                    },
+                    div().into_any_element(),
+                ),
+                self.render_setting_row(
+                    "llama-server 推理引擎",
+                    if llama_ok {
+                        "已检测到本机 llama-server"
+                    } else {
+                        "未检测到（请安装 llama.cpp 或放入数据目录 runtime/）"
+                    },
+                    div().into_any_element(),
+                ),
+            ]))
+            .into_any_element()
+    }
+
     fn render_settings_sync(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let (device_name, bundle_path_str, unresolved, ws_count, ql_count) = self
@@ -1269,14 +1535,115 @@ impl NookimWindow {
             cx,
         );
 
+        let chain_meta = self.runtime.config_sync.current_chain_meta();
+        let snapshots = self.runtime.config_sync.list_snapshots();
+        let device_name_for_chain = device_name.clone();
+        let chain_card = if let Some(meta) = chain_meta {
+            let chain_short: String = meta.chain_id.chars().take(12).collect();
+            self.render_grouped_card(vec![
+                self.render_setting_row(
+                    format!("Sync Chain 已启用 · Epoch {}", meta.epoch),
+                    format!("群 ID：{chain_short}… · {} 台成员设备 · 密钥存 Keychain/DPAPI", meta.members.len()),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(self.render_pill_button(
+                            "btn-chain-copy-phrase",
+                            "复制入群短语",
+                            false,
+                            |this, _, _, cx| match this.runtime.config_sync.export_join_phrase() {
+                                Ok(phrase) => {
+                                    this.runtime.clipboard.mark_self_copied(&phrase);
+                                    let _ = this.runtime.platform.copy_text(&phrase);
+                                    this.status_hint = Some("已复制加密入群短语（请私下粘贴给新设备）".into());
+                                    cx.notify();
+                                }
+                                Err(e) => {
+                                    this.status_hint = Some(e);
+                                    cx.notify();
+                                }
+                            },
+                            cx,
+                        ))
+                        .child(self.render_pill_button(
+                            "btn-chain-leave",
+                            "退出同步群",
+                            true,
+                            |this, _, _, cx| {
+                                let _ = this.runtime.config_sync.leave_chain();
+                                this.status_hint = Some("已退出 Sync Chain 并清除本机群密钥".into());
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .into_any_element(),
+                ),
+                self.render_setting_row(
+                    format!("本地配置快照（{}/5）", snapshots.len()),
+                    snapshots
+                        .first()
+                        .map(|s| format!("最新快照：{}", s.reason))
+                        .unwrap_or_else(|| "每次合并前自动备份，可一键回退".into()),
+                    self.render_pill_button(
+                        "btn-sync-rollback",
+                        "回退上一版本",
+                        false,
+                        |this, _, _, cx| {
+                            match this.runtime.config_sync.rollback_latest() {
+                                Ok(info) => {
+                                    if let Ok(reloaded) = nookim_kernel::ConfigService::load_or_create(
+                                        &this.runtime.config_dir,
+                                        this.runtime.platform.os_name(),
+                                    ) && let Ok(mut cfg) = this.runtime.config.lock()
+                                    {
+                                        *cfg = reloaded;
+                                    }
+                                    this.status_hint =
+                                        Some(format!("已回退至快照：{}", info.reason));
+                                }
+                                Err(e) => this.status_hint = Some(e),
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    ),
+                ),
+            ])
+        } else {
+            self.render_grouped_card(vec![self.render_setting_row(
+                "尚未创建多设备同步群",
+                "无账号模式：在本机生成加密群密钥后，通过短语加入第 2..N 台设备",
+                self.render_pill_button(
+                    "btn-chain-create",
+                    "创建同步群",
+                    false,
+                    move |this, _, _, cx| {
+                        match this
+                            .runtime
+                            .config_sync
+                            .create_new_chain(&device_name_for_chain)
+                        {
+                            Ok(_) => this.status_hint = Some("已创建加密 Sync Chain".into()),
+                            Err(e) => this.status_hint = Some(e),
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            )])
+        };
+
         let mut col = div()
             .flex()
             .flex_col()
             .gap(px(12.0))
             .child(self.render_page_header(
                 "设备与同步",
-                "四层分层配置：跨端仅导出 Shared 与 Platform，严禁泄漏本机路径、剪贴板记录与密钥",
+                "无账号 Sync Chain 自动同步与跨端配置包：仅同步 Shared 与可选同 OS Platform，严禁泄漏本机路径与密钥",
             ))
+            .child(self.render_group_label("无账号加密设备群（Sync Chain）"))
+            .child(chain_card)
             .child(self.render_group_label("跨端配置包（Windows ↔ macOS）"))
             .child(self.render_grouped_card(vec![
                 self.render_setting_row(

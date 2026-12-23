@@ -7,7 +7,11 @@ license.workspace = true
 [dependencies]
 mod-calculator.workspace = true
 mod-clipboard.workspace = true
+mod-config-sync.workspace = true
 mod-launcher.workspace = true
+mod-model-hub.workspace = true
+mod-ocr-translate.workspace = true
+mod-peer-link.workspace = true
 mod-proc.workspace = true
 mod-quick-run.workspace = true
 mod-scratchpad.workspace = true

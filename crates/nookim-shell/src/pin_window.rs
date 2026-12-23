@@ -18,7 +18,7 @@ use nookim_platform::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use smallvec::smallvec;
 
-const TOOLBAR_W: f32 = 150.0;
+const TOOLBAR_W: f32 = 218.0;
 const TOOLBAR_H: f32 = 28.0;
 const SHOW_DELAY: Duration = Duration::from_millis(140);
 const HIDE_DELAY: Duration = Duration::from_millis(320);
@@ -216,6 +216,20 @@ impl PinWindow {
             self.show_toolbar_now();
         }
         self.flash("已重置", cx);
+    }
+
+    pub(crate) fn ocr_or_translate_pinned(&mut self, auto_translate: bool, cx: &mut Context<Self>) {
+        self.context_menu_open = false;
+        if let Ok(png) = nookim_platform::capture::encode_rgba_to_png(
+            self.capture.width,
+            self.capture.height,
+            &self.capture.rgba,
+        ) {
+            crate::ocr_translate_view::push_shell_image_request(png, auto_translate);
+            self.flash(if auto_translate { "已送去翻译" } else { "已送去识字" }, cx);
+        } else {
+            self.flash("编码失败", cx);
+        }
     }
 
     pub(crate) fn copy_pinned(&mut self, cx: &mut Context<Self>) {
@@ -534,6 +548,52 @@ impl Render for PinToolbar {
                     .child(label),
             )
             .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(rgba(0xe2e8f024)))
+            .child(
+                div()
+                    .id("pin-tb-ocr")
+                    .px(px(5.0))
+                    .h(px(22.0))
+                    .rounded(px(4.5))
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.5))
+                    .text_color(rgba(0xe2e8f0ff))
+                    .hover(|s| s.bg(rgba(0xffffff1a)))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            if let Some(pin) = this.pin.upgrade() {
+                                pin.update(cx, |pin, cx| pin.ocr_or_translate_pinned(false, cx));
+                            }
+                        }),
+                    )
+                    .child("识字"),
+            )
+            .child(
+                div()
+                    .id("pin-tb-tr")
+                    .px(px(5.0))
+                    .h(px(22.0))
+                    .rounded(px(4.5))
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.5))
+                    .text_color(rgba(0x93c5fdff))
+                    .hover(|s| s.bg(rgba(0xffffff1a)))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            if let Some(pin) = this.pin.upgrade() {
+                                pin.update(cx, |pin, cx| pin.ocr_or_translate_pinned(true, cx));
+                            }
+                        }),
+                    )
+                    .child("译"),
+            )
             .child(self.tool_btn(
                 "pin-tb-copy",
                 "icons/copy.svg",

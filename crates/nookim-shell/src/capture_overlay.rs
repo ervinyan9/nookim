@@ -28,7 +28,7 @@ const SELECTION_BLUE_RING_HEX: u32 = 0x0066_ffe6;
 const HANDLE_HIT_RADIUS: f32 = 10.0;
 const MIN_SELECTION_PX: f32 = 12.0;
 
-const MAIN_TOOLBAR_W: f32 = 414.0;
+const MAIN_TOOLBAR_W: f32 = 472.0;
 const MAIN_TOOLBAR_H: f32 = 34.0;
 const SUBBAR_COLOR_W: f32 = 272.0;
 const SUBBAR_ARROW_W: f32 = 438.0;
@@ -1029,6 +1029,19 @@ impl CaptureOverlayWindow {
             let _ = cropped.save_png_to_default_dir();
             let _ = copy_image_to_clipboard(cropped.width, cropped.height, &cropped.rgba);
         });
+    }
+
+    fn finish_ocr_or_translate(&mut self, auto_translate: bool, window: &mut Window) {
+        self.commit_active_text();
+        let (cropped, _, _) = self.build_cropped();
+        self.close_and_release(window);
+        if let Ok(png) = nookim_platform::capture::encode_rgba_to_png(
+            cropped.width,
+            cropped.height,
+            &cropped.rgba,
+        ) {
+            crate::ocr_translate_view::push_shell_image_request(png, auto_translate);
+        }
     }
 
     fn finish_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2525,6 +2538,49 @@ impl Render for CaptureOverlayWindow {
                         }),
                         cx,
                     ))
+                    .child(toolbar_divider())
+                    .child(
+                        div()
+                            .id("act-ocr")
+                            .px(px(5.0))
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .text_color(rgba(0xe2e8f0ff))
+                            .hover(|s| s.bg(rgba(0xffffff1f)))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, window, _cx| {
+                                    this.finish_ocr_or_translate(false, window);
+                                }),
+                            )
+                            .child("识字"),
+                    )
+                    .child(
+                        div()
+                            .id("act-translate")
+                            .px(px(5.0))
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .text_color(rgba(0x93c5fdff))
+                            .hover(|s| s.bg(rgba(0xffffff1f)))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, window, _cx| {
+                                    this.finish_ocr_or_translate(true, window);
+                                }),
+                            )
+                            .child("译"),
+                    )
                     .child(toolbar_divider())
                     .child(self.icon_btn(
                         "act-pin",

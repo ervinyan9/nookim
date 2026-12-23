@@ -2,6 +2,8 @@ pub mod assets;
 pub mod capture_overlay;
 pub mod clipboard_view;
 pub mod motion;
+pub mod ocr_translate_view;
+pub mod peer_link_view;
 pub mod pin_window;
 pub mod scratchpad_view;
 pub mod settings_view;

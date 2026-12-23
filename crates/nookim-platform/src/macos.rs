@@ -282,6 +282,27 @@ impl crate::PlatformParity for MacPlatformHal {
     fn start_native_file_drag(raw_window_id: isize, paths: &[PathBuf]) -> PlatformResult<()> {
         start_native_file_drag_macos(raw_window_id, paths)
     }
+
+    fn save_secret(account: &str, secret: &[u8]) -> PlatformResult<()> {
+        security_framework::passwords::set_generic_password(LAUNCH_AGENT_LABEL, account, secret)
+            .map_err(|e| PlatformError::System(format!("Keychain 写入失败: {e}")))
+    }
+
+    fn load_secret(account: &str) -> PlatformResult<Option<Vec<u8>>> {
+        match security_framework::passwords::get_generic_password(LAUNCH_AGENT_LABEL, account) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
+            Err(e) => Err(PlatformError::System(format!("Keychain 读取失败: {e}"))),
+        }
+    }
+
+    fn delete_secret(account: &str) -> PlatformResult<()> {
+        match security_framework::passwords::delete_generic_password(LAUNCH_AGENT_LABEL, account) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == -25300 => Ok(()),
+            Err(e) => Err(PlatformError::System(format!("Keychain 删除失败: {e}"))),
+        }
+    }
 }
 
 impl PlatformHal for MacPlatformHal {
