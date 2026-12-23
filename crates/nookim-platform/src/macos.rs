@@ -161,6 +161,94 @@ const LAUNCH_AGENT_FILENAME: &str = "com.nookim.desktop.plist";
 
 pub struct MacPlatformHal;
 
+impl crate::PlatformParity for MacPlatformHal {
+    fn capture_active_monitor() -> PlatformResult<crate::capture::CapturedScreen> {
+        capture_active_monitor_macos()
+    }
+
+    fn copy_image_to_clipboard(width: u32, height: u32, rgba: &[u8]) -> PlatformResult<()> {
+        copy_image_to_clipboard_macos(width, height, rgba)
+    }
+
+    fn read_clipboard_image() -> PlatformResult<Option<crate::ClipboardImageData>> {
+        read_clipboard_image_macos()
+    }
+
+    fn copy_png_bytes_to_clipboard(png_bytes: &[u8]) -> PlatformResult<()> {
+        copy_png_bytes_to_clipboard_macos(png_bytes)
+    }
+
+    fn auto_paste_png_file(
+        path: &std::path::Path,
+        _target: Option<&FrontmostWindowSnapshot>,
+    ) -> PlatformResult<AutoPasteOutcome> {
+        auto_paste_png_file_macos(path)
+    }
+
+    fn position_native_window_exact(
+        raw_window_id: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        activate: bool,
+    ) {
+        position_native_window_exact(raw_window_id, x, y, width, height, activate);
+    }
+
+    fn set_native_window_opacity(raw_window_id: isize, alpha: f32) {
+        set_native_window_opacity(raw_window_id, alpha);
+    }
+
+    fn show_pin_toolbar(pin_window_id: isize, toolbar_window_id: isize, width: f32, height: f32) {
+        show_pin_toolbar(pin_window_id, toolbar_window_id, width, height);
+    }
+
+    fn hide_pin_toolbar(pin_window_id: isize, toolbar_window_id: isize) {
+        hide_pin_toolbar(pin_window_id, toolbar_window_id);
+    }
+
+    fn nudge_native_window(raw_window_id: isize, dx: f32, dy_down: f32) {
+        nudge_native_window(raw_window_id, dx, dy_down);
+    }
+
+    fn extract_app_icons_batch(jobs: &[(String, std::path::PathBuf)], size_px: u32) -> usize {
+        extract_icons_batch_macos(jobs, size_px)
+    }
+
+    fn local_clock_label() -> String {
+        local_clock_label()
+    }
+
+    fn fetch_local_temp_short() -> Option<String> {
+        fetch_local_temp_short()
+    }
+
+    fn clipboard_sequence_number() -> u32 {
+        clipboard_sequence_number()
+    }
+
+    fn is_autostart_enabled() -> bool {
+        is_autostart_enabled()
+    }
+
+    fn set_autostart_enabled(enabled: bool) -> PlatformResult<()> {
+        set_autostart_enabled(enabled)
+    }
+
+    fn configure_floating_window(raw_window_id: isize) {
+        configure_floating_window(raw_window_id);
+    }
+
+    fn show_and_focus_native_window(raw_window_id: isize, recenter: bool) {
+        show_and_focus_native_window(raw_window_id, recenter);
+    }
+
+    fn hide_native_window(raw_window_id: isize, restore_target: Option<u64>) {
+        hide_native_window(raw_window_id, restore_target);
+    }
+}
+
 impl PlatformHal for MacPlatformHal {
     fn os_name(&self) -> &'static str {
         "macOS"

@@ -234,6 +234,9 @@ nookim/
 8. **MCP 最小暴露与物理按键确认**：
    - **模块启用 ≠ MCP 暴露**（默认外部 MCP 零暴露，需按工具显式开启）。外部通过 `nookim mcp-stdio` 经当前用户专属权限的 Unix Domain Socket（`0600`）/ Windows Named Pipe 通信，**默认严禁监听 localhost TCP/HTTP 端口**。
    - 进程终止（`mod-proc`）、后台截屏、剪贴板全量读取永久禁止外部 Agent 静默执行；任何敏感或变更类调用必须弹出桌角顶层物理确认卡。
+9. **双端平台层一致性的编译期与静态强制检查**：
+   - `crates/nookim-platform` 中所有双端必选能力统一收口至 `PlatformHal` 或 `PlatformParity`（**禁止默认方法体**），确保 `MacPlatformHal`、`WindowsPlatformHal`、`FallbackPlatformHal` 缺任意一项即在编译期报错。
+   - 仓库根目录 [AGENTS.md](../AGENTS.md) 与 [scripts/check-platform-parity.py](../scripts/check-platform-parity.py)（已接入 `.github/workflows/ci.yml`）强制拦截未分类的新增顶层 `pub fn`、默认方法体和过期豁免项；单平台能力（`windows-only` / `macos-only`）与已知缺口（`known-gap`，如 `resize_floating_window`）必须显式登记原因。
 
 ---
 

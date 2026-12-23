@@ -438,22 +438,48 @@ pub fn start_platform_daemon(
     }
 }
 
+#[cfg(target_os = "macos")]
+type ActivePlatform = macos::MacPlatformHal;
+#[cfg(target_os = "windows")]
+type ActivePlatform = windows::WindowsPlatformHal;
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+type ActivePlatform = fallback::FallbackPlatformHal;
+
+pub(crate) trait PlatformParity {
+    fn capture_active_monitor() -> PlatformResult<capture::CapturedScreen>;
+    fn copy_image_to_clipboard(width: u32, height: u32, rgba: &[u8]) -> PlatformResult<()>;
+    fn read_clipboard_image() -> PlatformResult<Option<ClipboardImageData>>;
+    fn copy_png_bytes_to_clipboard(png_bytes: &[u8]) -> PlatformResult<()>;
+    fn auto_paste_png_file(
+        path: &std::path::Path,
+        target: Option<&FrontmostWindowSnapshot>,
+    ) -> PlatformResult<AutoPasteOutcome>;
+    fn position_native_window_exact(
+        raw_window_id: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        activate: bool,
+    );
+    fn set_native_window_opacity(raw_window_id: isize, alpha: f32);
+    fn show_pin_toolbar(pin_window_id: isize, toolbar_window_id: isize, width: f32, height: f32);
+    fn hide_pin_toolbar(pin_window_id: isize, toolbar_window_id: isize);
+    fn nudge_native_window(raw_window_id: isize, dx: f32, dy_down: f32);
+    fn extract_app_icons_batch(jobs: &[(String, std::path::PathBuf)], size_px: u32) -> usize;
+    fn local_clock_label() -> String;
+    fn fetch_local_temp_short() -> Option<String>;
+    fn clipboard_sequence_number() -> u32;
+    fn is_autostart_enabled() -> bool;
+    fn set_autostart_enabled(enabled: bool) -> PlatformResult<()>;
+    fn configure_floating_window(raw_window_id: isize);
+    fn show_and_focus_native_window(raw_window_id: isize, recenter: bool);
+    fn hide_native_window(raw_window_id: isize, restore_target: Option<u64>);
+}
+
 /// 捕获鼠标当前所在显示器的完整物理画面（用于 M4 截屏冻结底图）。
 pub fn capture_active_monitor() -> PlatformResult<capture::CapturedScreen> {
-    #[cfg(target_os = "windows")]
-    {
-        windows_capture::capture_active_monitor_win32()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::capture_active_monitor_macos()
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        Err(PlatformError::Unsupported(
-            "当前平台屏幕捕获将在对应系统阶段补齐".into(),
-        ))
-    }
+    ActivePlatform::capture_active_monitor()
 }
 
 /// 从系统剪贴板读取到的标准化 PNG 图像数据。
@@ -464,65 +490,21 @@ pub struct ClipboardImageData {
     pub png_bytes: Vec<u8>,
 }
 
-/// 将 RGBA8888 图像写入系统剪贴板（Windows 同步写入 CF_DIB + PNG；macOS 直写 public.png）。
+/// 将 RGBA8888 图像写入系统剪贴板（Windows 同步写入 CF_DIBV5 + CF_DIB + PNG；macOS 直写 public.png）。
 pub fn copy_image_to_clipboard(width: u32, height: u32, rgba: &[u8]) -> PlatformResult<()> {
-    #[cfg(target_os = "windows")]
-    {
-        windows_capture::copy_image_to_clipboard_win32(width, height, rgba)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::copy_image_to_clipboard_macos(width, height, rgba)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = (width, height, rgba);
-        Err(PlatformError::Unsupported(
-            "当前平台图像剪贴板将在对应系统阶段补齐".into(),
-        ))
-    }
+    ActivePlatform::copy_image_to_clipboard(width, height, rgba)
 }
 
 /// 无子进程读取当前系统剪贴板中的图像（若当前剪贴板无图像则返回 `Ok(None)`）。
 pub fn read_clipboard_image() -> PlatformResult<Option<ClipboardImageData>> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::read_clipboard_image_macos()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        windows_capture::read_clipboard_image_win32()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        Ok(None)
-    }
+    ActivePlatform::read_clipboard_image()
 }
 
 /// 将指定本地 PNG 文件写入系统剪贴板。
 pub fn copy_png_file_to_clipboard(path: &std::path::Path) -> PlatformResult<()> {
     let png_bytes = std::fs::read(path)
         .map_err(|e| PlatformError::System(format!("读取 PNG 文件失败: {e}")))?;
-    #[cfg(target_os = "macos")]
-    {
-        macos::copy_png_bytes_to_clipboard_macos(&png_bytes)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let cropped = capture::decode_png_to_cropped(&png_bytes)?;
-        windows_capture::copy_image_to_clipboard_win32(
-            cropped.width,
-            cropped.height,
-            &cropped.rgba,
-        )
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = png_bytes;
-        Err(PlatformError::Unsupported(
-            "当前平台图像剪贴板将在对应系统阶段补齐".into(),
-        ))
-    }
+    ActivePlatform::copy_png_bytes_to_clipboard(&png_bytes)
 }
 
 /// 将指定本地 PNG 文件写入系统剪贴板，并在已授权辅助功能 / 目标为普通权限窗口时自动触发粘贴按键。
@@ -530,24 +512,7 @@ pub fn auto_paste_png_file(
     path: &std::path::Path,
     target: Option<&FrontmostWindowSnapshot>,
 ) -> PlatformResult<AutoPasteOutcome> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = target;
-        macos::auto_paste_png_file_macos(path)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        copy_png_file_to_clipboard(path)?;
-        Ok(windows::focus_and_send_ctrl_v(target))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = target;
-        copy_png_file_to_clipboard(path)?;
-        Ok(AutoPasteOutcome::FallbackCopied(
-            "已复制图片到剪贴板，可按 Ctrl+V 粘贴".into(),
-        ))
-    }
+    ActivePlatform::auto_paste_png_file(path, target)
 }
 
 /// 将原生浮窗精确定位到指定物理像素矩形并置顶（支持多屏混合 DPI）。
@@ -559,59 +524,27 @@ pub fn position_native_window_exact(
     height: i32,
     activate: bool,
 ) {
-    #[cfg(target_os = "windows")]
-    windows_capture::position_native_window_exact_win32(
-        raw_window_id,
-        x,
-        y,
-        width,
-        height,
-        activate,
-    );
-    #[cfg(target_os = "macos")]
-    macos::position_native_window_exact(raw_window_id, x, y, width, height, activate);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = (raw_window_id, x, y, width, height, activate);
+    ActivePlatform::position_native_window_exact(raw_window_id, x, y, width, height, activate);
 }
 
 /// 动态调整原生浮窗透明度（`0.25..=1.0`，供钉图叠图像素对比使用）。
 pub fn set_native_window_opacity(raw_window_id: isize, alpha: f32) {
-    #[cfg(target_os = "windows")]
-    windows_capture::set_native_window_opacity_win32(raw_window_id, alpha);
-    #[cfg(target_os = "macos")]
-    macos::set_native_window_opacity(raw_window_id, alpha);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = (raw_window_id, alpha);
+    ActivePlatform::set_native_window_opacity(raw_window_id, alpha);
 }
 
 /// 将钉图操作栏窗口挂到钉图窗口外侧（下/上/右/左优先，无空间才退入图内），并随钉图拖动。
 pub fn show_pin_toolbar(pin_window_id: isize, toolbar_window_id: isize, width: f32, height: f32) {
-    #[cfg(target_os = "windows")]
-    windows_capture::show_pin_toolbar_win32(pin_window_id, toolbar_window_id, width, height);
-    #[cfg(target_os = "macos")]
-    macos::show_pin_toolbar(pin_window_id, toolbar_window_id, width, height);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = (pin_window_id, toolbar_window_id, width, height);
+    ActivePlatform::show_pin_toolbar(pin_window_id, toolbar_window_id, width, height);
 }
 
 /// 隐藏并卸下钉图操作栏窗口。
 pub fn hide_pin_toolbar(pin_window_id: isize, toolbar_window_id: isize) {
-    #[cfg(target_os = "windows")]
-    windows_capture::hide_pin_toolbar_win32(pin_window_id, toolbar_window_id);
-    #[cfg(target_os = "macos")]
-    macos::hide_pin_toolbar(pin_window_id, toolbar_window_id);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = (pin_window_id, toolbar_window_id);
+    ActivePlatform::hide_pin_toolbar(pin_window_id, toolbar_window_id);
 }
 
 /// 按逻辑像素增量微移原生浮窗位置（`dy_down > 0` 表示向下移动，供方向键 1px/10px 对齐比对）。
 pub fn nudge_native_window(raw_window_id: isize, dx: f32, dy_down: f32) {
-    #[cfg(target_os = "windows")]
-    windows_capture::nudge_native_window_win32(raw_window_id, dx, dy_down);
-    #[cfg(target_os = "macos")]
-    macos::nudge_native_window(raw_window_id, dx, dy_down);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = (raw_window_id, dx, dy_down);
+    ActivePlatform::nudge_native_window(raw_window_id, dx, dy_down);
 }
 
 /// 系统级应用发现记录（Windows `shell:AppsFolder` UWP/MSIX 等）。
@@ -637,19 +570,7 @@ pub fn discover_platform_apps() -> Vec<DiscoveredPlatformApp> {
 
 /// 批量提取应用原版彩色图标到指定本地 PNG 缓存路径（返回成功或已命中的数量）。
 pub fn extract_app_icons_batch(jobs: &[(String, std::path::PathBuf)], size_px: u32) -> usize {
-    #[cfg(target_os = "windows")]
-    {
-        windows_icons::extract_icons_batch(jobs, size_px)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::extract_icons_batch_macos(jobs, size_px)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = (jobs, size_px);
-        0
-    }
+    ActivePlatform::extract_app_icons_batch(jobs, size_px)
 }
 
 /// 查询应用包的本地化显示名称（macOS 支持读取 `zh-Hans.lproj` / `NSFileManager` 中文名，如 `WeChat.app` -> `微信`）。
@@ -667,50 +588,17 @@ pub fn localized_app_display_name(app_path: &std::path::Path) -> Option<String> 
 
 /// 返回简洁的本地星期与时间文案（如 `周六 19:03`，供顶栏右侧静默环境条使用）。
 pub fn local_clock_label() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        windows::local_clock_label()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::local_clock_label()
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        String::new()
-    }
+    ActivePlatform::local_clock_label()
 }
 
 /// 静默拉取本地简短气温（如 `10°C`；离线或超时直接返回 None，绝不报错打扰）。
 pub fn fetch_local_temp_short() -> Option<String> {
-    #[cfg(target_os = "windows")]
-    {
-        windows::fetch_local_temp_short()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::fetch_local_temp_short()
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        None
-    }
+    ActivePlatform::fetch_local_temp_short()
 }
 
 /// 无锁只读查询系统剪贴板变更序号（Windows `GetClipboardSequenceNumber` / macOS `NSPasteboard.changeCount`）。
 pub fn clipboard_sequence_number() -> u32 {
-    #[cfg(target_os = "windows")]
-    {
-        windows::clipboard_sequence_number()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::clipboard_sequence_number()
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        0
-    }
+    ActivePlatform::clipboard_sequence_number()
 }
 
 /// 查询当前剪贴板来源应用名称（Windows 优先经 `GetClipboardOwner` 解析，空或自身时回退前台窗口）。
@@ -727,57 +615,22 @@ pub fn clipboard_owner_app_name() -> Option<String> {
 
 /// 查询当前用户开机自启是否已启用（Windows: HKCU Run；macOS: LaunchAgent；无需管理员权限）。
 pub fn is_autostart_enabled() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        windows::is_autostart_enabled()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::is_autostart_enabled()
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        false
-    }
+    ActivePlatform::is_autostart_enabled()
 }
 
 /// 切换当前用户开机自启状态（严格运行在普通用户权限）。
 pub fn set_autostart_enabled(enabled: bool) -> PlatformResult<()> {
-    #[cfg(target_os = "windows")]
-    {
-        windows::set_autostart_enabled(enabled)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::set_autostart_enabled(enabled)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = enabled;
-        Err(PlatformError::Unsupported(
-            "autostart pending platform implementation".into(),
-        ))
-    }
+    ActivePlatform::set_autostart_enabled(enabled)
 }
 
 /// 配置原生浮窗属性（Windows 下设为工具窗口，不占据底部任务栏与 Alt+Tab 列表；macOS 下配置面板阴影与层级）。
 pub fn configure_floating_window(raw_window_id: isize) {
-    #[cfg(target_os = "windows")]
-    windows::configure_floating_window(raw_window_id);
-    #[cfg(target_os = "macos")]
-    macos::configure_floating_window(raw_window_id);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = raw_window_id;
+    ActivePlatform::configure_floating_window(raw_window_id);
 }
 
 /// 将原生浮窗定位并置顶获取焦点（recenter=true 时居中定位到鼠标所在屏幕上方黄金位）。
 pub fn show_and_focus_native_window(raw_window_id: isize, recenter: bool) {
-    #[cfg(target_os = "windows")]
-    windows::show_and_focus_native_window(raw_window_id, recenter);
-    #[cfg(target_os = "macos")]
-    macos::show_and_focus_native_window(raw_window_id, recenter);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = (raw_window_id, recenter);
+    ActivePlatform::show_and_focus_native_window(raw_window_id, recenter);
 }
 
 /// 顶边锚定调整浮窗尺寸（macOS AppKit 左下原点坐标系下保持窗口上沿不动、向下展开或收拢）。
@@ -790,12 +643,7 @@ pub fn resize_floating_window(raw_window_id: isize, width: f32, height: f32) {
 
 /// 立即隐藏原生浮窗，并尽量把系统焦点归还给唤出前的前台窗口。
 pub fn hide_native_window(raw_window_id: isize, restore_target: Option<u64>) {
-    #[cfg(target_os = "windows")]
-    windows::hide_native_window(raw_window_id, restore_target);
-    #[cfg(target_os = "macos")]
-    macos::hide_native_window(raw_window_id, restore_target);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = (raw_window_id, restore_target);
+    ActivePlatform::hide_native_window(raw_window_id, restore_target);
 }
 
 /// 跨平台系统底层抽象（macOS / Windows 条件编译实现）。

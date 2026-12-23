@@ -171,6 +171,16 @@ const ICON_BOOKMARK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox
   <path d="M5 3.2h10A1.3 1.3 0 0 1 16.3 4.5v12.3l-6.3-3.9-6.3 3.9V4.5A1.3 1.3 0 0 1 5 3.2Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
 </svg>"#;
 
+const ICON_STEP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+  <circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.9"/>
+  <path d="M8.5 7.4 10.5 6v8M8.3 14h4.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_PIPETTE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+  <path d="m11.5 5 3.5 3.5M13.2 3.3a2.4 2.4 0 0 1 3.5 3.5l-1.9 1.9-3.5-3.5 1.9-1.9Z" fill="currentColor"/>
+  <path d="M12.2 6.8 5.2 13.8l-1.7 2.7 2.7-1.7 7-7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
 /// 将模块返回的短图标代号映射为内置矢量路径。
 pub fn resolve_icon_path(icon_key: &str) -> &'static str {
     match icon_key {
@@ -236,6 +246,8 @@ impl AssetSource for NookimAssets {
             "icons/text.svg" => Some(ICON_TEXT),
             "icons/check.svg" => Some(ICON_CHECK),
             "icons/bookmark.svg" => Some(ICON_BOOKMARK),
+            "icons/step.svg" => Some(ICON_STEP),
+            "icons/pipette.svg" => Some(ICON_PIPETTE),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -278,6 +290,8 @@ impl AssetSource for NookimAssets {
             "icons/text.svg".into(),
             "icons/check.svg".into(),
             "icons/bookmark.svg".into(),
+            "icons/step.svg".into(),
+            "icons/pipette.svg".into(),
         ])
     }
 }

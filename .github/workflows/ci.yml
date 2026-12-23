@@ -55,6 +55,11 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Check platform parity contract
+        if: matrix.label == 'macos-arm64'
+        shell: bash
+        run: python3 scripts/check-platform-parity.py
+
       - name: Check workspace
         run: cargo check --workspace --target ${{ matrix.target }}
 

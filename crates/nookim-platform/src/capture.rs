@@ -68,6 +68,8 @@ pub enum AnnotationTool {
     Pen,
     Text,
     Mosaic,
+    Step,
+    Picker,
 }
 
 /// 单条标注图元（坐标以截取帧的物理像素为准）。
@@ -96,6 +98,8 @@ pub enum AnnotationShape {
         y1: f32,
         color: [u8; 4],
         stroke_px: f32,
+        head: bool,
+        dashed: bool,
     },
     Pen {
         points: Vec<(f32, f32)>,
@@ -115,6 +119,20 @@ pub enum AnnotationShape {
         x1: f32,
         y1: f32,
         block_px: u32,
+    },
+    Blur {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius_px: u32,
+    },
+    Step {
+        x: f32,
+        y: f32,
+        number: u32,
+        color: [u8; 4],
+        radius_px: f32,
     },
 }
 
@@ -221,6 +239,24 @@ impl CapturedScreen {
                         block_px.max(6),
                     );
                 }
+                AnnotationShape::Blur {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    radius_px,
+                } => {
+                    apply_frosted_blur(
+                        &mut out,
+                        out_w,
+                        out_h,
+                        x0 - ox,
+                        y0 - oy,
+                        x1 - ox,
+                        y1 - oy,
+                        radius_px.clamp(3, 40),
+                    );
+                }
                 AnnotationShape::Rect {
                     x0,
                     y0,
@@ -268,6 +304,8 @@ impl CapturedScreen {
                     y1,
                     color,
                     stroke_px,
+                    head,
+                    dashed,
                 } => {
                     draw_arrow(
                         &mut out,
@@ -279,6 +317,8 @@ impl CapturedScreen {
                         y1 - oy,
                         color,
                         stroke_px.max(1.5),
+                        head,
+                        dashed,
                     );
                 }
                 AnnotationShape::Pen {
@@ -304,6 +344,24 @@ impl CapturedScreen {
                         text,
                         color,
                         font_size_px.max(10.0),
+                    );
+                }
+                AnnotationShape::Step {
+                    x,
+                    y,
+                    number,
+                    color,
+                    radius_px,
+                } => {
+                    draw_step_badge(
+                        &mut out,
+                        out_w,
+                        out_h,
+                        x - ox,
+                        y - oy,
+                        number,
+                        color,
+                        radius_px.max(8.0),
                     );
                 }
             }
@@ -600,6 +658,108 @@ fn apply_mosaic(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn apply_frosted_blur(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: u32,
+) {
+    let min_x = x0.min(x1).max(0.0).floor() as usize;
+    let max_x = x0.max(x1).min(w as f32).ceil() as usize;
+    let min_y = y0.min(y1).max(0.0).floor() as usize;
+    let max_y = y0.max(y1).min(h as f32).ceil() as usize;
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
+    let rw = max_x - min_x;
+    let rh = max_y - min_y;
+    let r = radius.max(1) as usize;
+    let win = (r * 2 + 1) as u32;
+    let stride = w as usize;
+
+    let mut cur = vec![0u8; rw * rh * 3];
+    let mut tmp = vec![0u8; rw * rh * 3];
+    for ry in 0..rh {
+        let src_row = (min_y + ry) * stride + min_x;
+        let dst_row = ry * rw;
+        for rx in 0..rw {
+            let si = (src_row + rx) * 4;
+            let di = (dst_row + rx) * 3;
+            cur[di] = rgba[si];
+            cur[di + 1] = rgba[si + 1];
+            cur[di + 2] = rgba[si + 2];
+        }
+    }
+
+    for _pass in 0..2 {
+        for ry in 0..rh {
+            let row_off = ry * rw * 3;
+            let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+            for dx in -(r as isize)..=(r as isize) {
+                let cx = dx.clamp(0, (rw - 1) as isize) as usize;
+                let i = row_off + cx * 3;
+                sr += cur[i] as u32;
+                sg += cur[i + 1] as u32;
+                sb += cur[i + 2] as u32;
+            }
+            for rx in 0..rw {
+                let oi = row_off + rx * 3;
+                tmp[oi] = (sr / win) as u8;
+                tmp[oi + 1] = (sg / win) as u8;
+                tmp[oi + 2] = (sb / win) as u8;
+                let rem_x = (rx as isize - r as isize).clamp(0, (rw - 1) as isize) as usize;
+                let add_x = (rx as isize + r as isize + 1).clamp(0, (rw - 1) as isize) as usize;
+                let ri = row_off + rem_x * 3;
+                let ai = row_off + add_x * 3;
+                sr = sr + cur[ai] as u32 - cur[ri] as u32;
+                sg = sg + cur[ai + 1] as u32 - cur[ri + 1] as u32;
+                sb = sb + cur[ai + 2] as u32 - cur[ri + 2] as u32;
+            }
+        }
+        for rx in 0..rw {
+            let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+            for dy in -(r as isize)..=(r as isize) {
+                let cy = dy.clamp(0, (rh - 1) as isize) as usize;
+                let i = (cy * rw + rx) * 3;
+                sr += tmp[i] as u32;
+                sg += tmp[i + 1] as u32;
+                sb += tmp[i + 2] as u32;
+            }
+            for ry in 0..rh {
+                let oi = (ry * rw + rx) * 3;
+                cur[oi] = (sr / win) as u8;
+                cur[oi + 1] = (sg / win) as u8;
+                cur[oi + 2] = (sb / win) as u8;
+                let rem_y = (ry as isize - r as isize).clamp(0, (rh - 1) as isize) as usize;
+                let add_y = (ry as isize + r as isize + 1).clamp(0, (rh - 1) as isize) as usize;
+                let ri = (rem_y * rw + rx) * 3;
+                let ai = (add_y * rw + rx) * 3;
+                sr = sr + tmp[ai] as u32 - tmp[ri] as u32;
+                sg = sg + tmp[ai + 1] as u32 - tmp[ri + 1] as u32;
+                sb = sb + tmp[ai + 2] as u32 - tmp[ri + 2] as u32;
+            }
+        }
+    }
+
+    for ry in 0..rh {
+        let dst_row = (min_y + ry) * stride + min_x;
+        let src_row = ry * rw;
+        for rx in 0..rw {
+            let si = (src_row + rx) * 3;
+            let di = (dst_row + rx) * 4;
+            rgba[di] = cur[si];
+            rgba[di + 1] = cur[si + 1];
+            rgba[di + 2] = cur[si + 2];
+            rgba[di + 3] = 255;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_rect_outline(
     rgba: &mut [u8],
     w: u32,
@@ -797,6 +957,8 @@ fn draw_arrow(
     y1: f32,
     color: [u8; 4],
     stroke: f32,
+    head: bool,
+    dashed: bool,
 ) {
     let dx = x1 - x0;
     let dy = y1 - y0;
@@ -809,30 +971,261 @@ fn draw_arrow(
     let px_n = -uy;
     let py_n = ux;
 
-    let head_len = (stroke * 4.5).clamp(14.0, 28.0).min(len * 0.6);
-    let head_half_w = head_len * 0.45;
-    let shaft_end_x = x1 - ux * (head_len * 0.72);
-    let shaft_end_y = y1 - uy * (head_len * 0.72);
+    let (shaft_end_x, shaft_end_y, head_dims) = if head {
+        let head_len = (stroke * 4.6).clamp(15.0, 34.0).min(len * 0.62);
+        let head_half_w = head_len * 0.38;
+        let notch_depth = head_len * 0.24;
+        let end_x = x1 - ux * (head_len - notch_depth);
+        let end_y = y1 - uy * (head_len - notch_depth);
+        (end_x, end_y, Some((head_len, head_half_w, notch_depth)))
+    } else {
+        (x1, y1, None)
+    };
 
-    draw_thick_segment(rgba, w, h, x0, y0, shaft_end_x, shaft_end_y, stroke, color);
+    if dashed {
+        let dash = (stroke * 3.2).max(9.0);
+        let gap = (stroke * 2.2).max(6.5);
+        draw_dashed_segment(
+            rgba,
+            w,
+            h,
+            x0,
+            y0,
+            shaft_end_x,
+            shaft_end_y,
+            stroke,
+            dash,
+            gap,
+            color,
+        );
+    } else {
+        draw_thick_segment(rgba, w, h, x0, y0, shaft_end_x, shaft_end_y, stroke, color);
+    }
 
-    // 实心三角形箭头
-    let base_x = x1 - ux * head_len;
-    let base_y = y1 - uy * head_len;
-    let left_x = base_x + px_n * head_half_w;
-    let left_y = base_y + py_n * head_half_w;
-    let right_x = base_x - px_n * head_half_w;
-    let right_y = base_y - py_n * head_half_w;
+    if let Some((head_len, head_half_w, notch_depth)) = head_dims {
+        let base_x = x1 - ux * head_len;
+        let base_y = y1 - uy * head_len;
+        let left_x = base_x + px_n * head_half_w;
+        let left_y = base_y + py_n * head_half_w;
+        let right_x = base_x - px_n * head_half_w;
+        let right_y = base_y - py_n * head_half_w;
+        let notch_x = x1 - ux * (head_len - notch_depth);
+        let notch_y = y1 - uy * (head_len - notch_depth);
 
-    fill_triangle(
-        rgba,
-        w,
-        h,
-        (x1, y1),
-        (left_x, left_y),
-        (right_x, right_y),
-        color,
-    );
+        fill_triangle(
+            rgba,
+            w,
+            h,
+            (x1, y1),
+            (left_x, left_y),
+            (notch_x, notch_y),
+            color,
+        );
+        fill_triangle(
+            rgba,
+            w,
+            h,
+            (x1, y1),
+            (notch_x, notch_y),
+            (right_x, right_y),
+            color,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dashed_segment(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    stroke: f32,
+    dash: f32,
+    gap: f32,
+    color: [u8; 4],
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1.0 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let step = (dash + gap).max(1.0);
+    let mut dist = 0.0f32;
+    while dist < len {
+        let seg_end = (dist + dash).min(len);
+        draw_thick_segment(
+            rgba,
+            w,
+            h,
+            x0 + ux * dist,
+            y0 + uy * dist,
+            x0 + ux * seg_end,
+            y0 + uy * seg_end,
+            stroke,
+            color,
+        );
+        dist += step;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_step_badge(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    cx: f32,
+    cy: f32,
+    number: u32,
+    color: [u8; 4],
+    radius: f32,
+) {
+    let border_w = (radius * 0.14).clamp(1.5, 3.0);
+    let pad = (radius + border_w + 3.0).ceil() as i32;
+    let min_x = ((cx.floor() as i32) - pad).max(0);
+    let max_x = ((cx.ceil() as i32) + pad).min(w as i32 - 1);
+    let min_y = ((cy.floor() as i32) - pad).max(0);
+    let max_y = ((cy.ceil() as i32) + pad).min(h as i32 - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let inner_r = radius - border_w;
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let sdist = ((fx - cx).powi(2) + (fy - (cy + 1.5)).powi(2)).sqrt();
+            if sdist <= radius + border_w + 2.0 {
+                let scov = ((radius + border_w + 2.0 - sdist) / 2.2).clamp(0.0, 1.0);
+                blend_pixel(rgba, w, px as u32, py as u32, [0, 0, 0, 90], scov);
+            }
+            let dist = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            if dist <= radius + 0.7 {
+                let outer_cov = (radius + 0.7 - dist).clamp(0.0, 1.0);
+                blend_pixel(rgba, w, px as u32, py as u32, [255, 255, 255, 255], outer_cov);
+            }
+            if dist <= inner_r + 0.7 {
+                let inner_cov = (inner_r + 0.7 - dist).clamp(0.0, 1.0);
+                blend_pixel(rgba, w, px as u32, py as u32, color, inner_cov);
+            }
+        }
+    }
+
+    let text = number.to_string();
+    let digit_count = text.len() as f32;
+    let digit_h = (inner_r * 1.15).max(8.0);
+    let digit_w = digit_h * (if digit_count > 1.0 { 0.48 } else { 0.58 });
+    let gap = digit_w * 0.28;
+    let total_w = digit_count * digit_w + (digit_count - 1.0).max(0.0) * gap;
+    let start_x = cx - total_w * 0.5;
+    let top_y = cy - digit_h * 0.5;
+    let stroke = (digit_h * 0.19).clamp(1.6, 3.6);
+    let fg = if color[0] > 235 && color[1] > 235 && color[2] > 235 {
+        [17, 24, 39, 255]
+    } else {
+        [255, 255, 255, 255]
+    };
+
+    for (idx, ch) in text.chars().enumerate() {
+        let dx = start_x + idx as f32 * (digit_w + gap);
+        draw_vector_digit(rgba, w, h, ch, dx, top_y, digit_w, digit_h, stroke, fg);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_vector_digit(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    ch: char,
+    x: f32,
+    y: f32,
+    dw: f32,
+    dh: f32,
+    stroke: f32,
+    color: [u8; 4],
+) {
+    let segs: &[((f32, f32), (f32, f32))] = match ch {
+        '0' => &[
+            ((0.15, 0.05), (0.85, 0.05)),
+            ((0.85, 0.05), (0.85, 0.95)),
+            ((0.85, 0.95), (0.15, 0.95)),
+            ((0.15, 0.95), (0.15, 0.05)),
+        ],
+        '1' => &[
+            ((0.25, 0.24), (0.56, 0.05)),
+            ((0.56, 0.05), (0.56, 0.95)),
+            ((0.25, 0.95), (0.85, 0.95)),
+        ],
+        '2' => &[
+            ((0.15, 0.16), (0.5, 0.05)),
+            ((0.5, 0.05), (0.85, 0.22)),
+            ((0.85, 0.22), (0.85, 0.38)),
+            ((0.85, 0.38), (0.15, 0.95)),
+            ((0.15, 0.95), (0.88, 0.95)),
+        ],
+        '3' => &[
+            ((0.15, 0.08), (0.82, 0.08)),
+            ((0.82, 0.08), (0.82, 0.48)),
+            ((0.30, 0.48), (0.82, 0.48)),
+            ((0.82, 0.48), (0.82, 0.92)),
+            ((0.82, 0.92), (0.15, 0.92)),
+        ],
+        '4' => &[
+            ((0.72, 0.95), (0.72, 0.05)),
+            ((0.72, 0.05), (0.12, 0.65)),
+            ((0.12, 0.65), (0.90, 0.65)),
+        ],
+        '5' => &[
+            ((0.84, 0.06), (0.18, 0.06)),
+            ((0.18, 0.06), (0.18, 0.47)),
+            ((0.18, 0.47), (0.82, 0.47)),
+            ((0.82, 0.47), (0.82, 0.92)),
+            ((0.82, 0.92), (0.15, 0.92)),
+        ],
+        '6' => &[
+            ((0.80, 0.06), (0.20, 0.06)),
+            ((0.20, 0.06), (0.16, 0.92)),
+            ((0.16, 0.92), (0.84, 0.92)),
+            ((0.84, 0.92), (0.84, 0.50)),
+            ((0.84, 0.50), (0.18, 0.50)),
+        ],
+        '7' => &[((0.12, 0.06), (0.88, 0.06)), ((0.88, 0.06), (0.36, 0.95))],
+        '8' => &[
+            ((0.18, 0.06), (0.82, 0.06)),
+            ((0.82, 0.06), (0.82, 0.94)),
+            ((0.82, 0.94), (0.18, 0.94)),
+            ((0.18, 0.94), (0.18, 0.06)),
+            ((0.18, 0.50), (0.82, 0.50)),
+        ],
+        '9' => &[
+            ((0.20, 0.94), (0.80, 0.94)),
+            ((0.80, 0.94), (0.84, 0.08)),
+            ((0.84, 0.08), (0.16, 0.08)),
+            ((0.16, 0.08), (0.16, 0.50)),
+            ((0.16, 0.50), (0.82, 0.50)),
+        ],
+        _ => &[],
+    };
+    for &((ax, ay), (bx, by)) in segs {
+        draw_thick_segment(
+            rgba,
+            w,
+            h,
+            x + ax * dw,
+            y + ay * dh,
+            x + bx * dw,
+            y + by * dh,
+            stroke,
+            color,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1005,6 +1398,32 @@ mod tests {
                     y1: 18.0,
                     color: [239, 68, 68, 255],
                     stroke_px: 3.0,
+                    head: true,
+                    dashed: false,
+                },
+                AnnotationShape::Arrow {
+                    x0: 20.0,
+                    y0: 22.0,
+                    x1: 42.0,
+                    y1: 22.0,
+                    color: [0, 102, 255, 255],
+                    stroke_px: 2.5,
+                    head: false,
+                    dashed: true,
+                },
+                AnnotationShape::Blur {
+                    x0: 28.0,
+                    y0: 28.0,
+                    x1: 46.0,
+                    y1: 46.0,
+                    radius_px: 6,
+                },
+                AnnotationShape::Step {
+                    x: 24.0,
+                    y: 36.0,
+                    number: 1,
+                    color: [255, 26, 26, 255],
+                    radius_px: 10.0,
                 },
                 AnnotationShape::Ellipse {
                     x0: 18.0,

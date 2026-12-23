@@ -1068,3 +1068,109 @@ impl PlatformHal for WindowsPlatformHal {
         Ok((code, combined.trim().to_string()))
     }
 }
+
+impl crate::PlatformParity for WindowsPlatformHal {
+    fn capture_active_monitor() -> PlatformResult<crate::capture::CapturedScreen> {
+        crate::windows_capture::capture_active_monitor_win32()
+    }
+
+    fn copy_image_to_clipboard(width: u32, height: u32, rgba: &[u8]) -> PlatformResult<()> {
+        crate::windows_capture::copy_image_to_clipboard_win32(width, height, rgba)
+    }
+
+    fn read_clipboard_image() -> PlatformResult<Option<crate::ClipboardImageData>> {
+        crate::windows_capture::read_clipboard_image_win32()
+    }
+
+    fn copy_png_bytes_to_clipboard(png_bytes: &[u8]) -> PlatformResult<()> {
+        let cropped = crate::capture::decode_png_to_cropped(png_bytes)?;
+        crate::windows_capture::copy_image_to_clipboard_win32(
+            cropped.width,
+            cropped.height,
+            &cropped.rgba,
+        )
+    }
+
+    fn auto_paste_png_file(
+        path: &std::path::Path,
+        target: Option<&FrontmostWindowSnapshot>,
+    ) -> PlatformResult<AutoPasteOutcome> {
+        crate::copy_png_file_to_clipboard(path)?;
+        Ok(focus_and_send_ctrl_v(target))
+    }
+
+    fn position_native_window_exact(
+        raw_window_id: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        activate: bool,
+    ) {
+        crate::windows_capture::position_native_window_exact_win32(
+            raw_window_id,
+            x,
+            y,
+            width,
+            height,
+            activate,
+        );
+    }
+
+    fn set_native_window_opacity(raw_window_id: isize, alpha: f32) {
+        crate::windows_capture::set_native_window_opacity_win32(raw_window_id, alpha);
+    }
+
+    fn show_pin_toolbar(pin_window_id: isize, toolbar_window_id: isize, width: f32, height: f32) {
+        crate::windows_capture::show_pin_toolbar_win32(
+            pin_window_id,
+            toolbar_window_id,
+            width,
+            height,
+        );
+    }
+
+    fn hide_pin_toolbar(pin_window_id: isize, toolbar_window_id: isize) {
+        crate::windows_capture::hide_pin_toolbar_win32(pin_window_id, toolbar_window_id);
+    }
+
+    fn nudge_native_window(raw_window_id: isize, dx: f32, dy_down: f32) {
+        crate::windows_capture::nudge_native_window_win32(raw_window_id, dx, dy_down);
+    }
+
+    fn extract_app_icons_batch(jobs: &[(String, std::path::PathBuf)], size_px: u32) -> usize {
+        crate::windows_icons::extract_icons_batch(jobs, size_px)
+    }
+
+    fn local_clock_label() -> String {
+        local_clock_label()
+    }
+
+    fn fetch_local_temp_short() -> Option<String> {
+        fetch_local_temp_short()
+    }
+
+    fn clipboard_sequence_number() -> u32 {
+        clipboard_sequence_number()
+    }
+
+    fn is_autostart_enabled() -> bool {
+        is_autostart_enabled()
+    }
+
+    fn set_autostart_enabled(enabled: bool) -> PlatformResult<()> {
+        set_autostart_enabled(enabled)
+    }
+
+    fn configure_floating_window(raw_window_id: isize) {
+        configure_floating_window(raw_window_id);
+    }
+
+    fn show_and_focus_native_window(raw_window_id: isize, recenter: bool) {
+        show_and_focus_native_window(raw_window_id, recenter);
+    }
+
+    fn hide_native_window(raw_window_id: isize, restore_target: Option<u64>) {
+        hide_native_window(raw_window_id, restore_target);
+    }
+}

@@ -3,12 +3,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
-    App, AppContext, Bounds, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
-    FocusHandle, Focusable, FontWeight, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement,
-    PathBuilder, Pixels, Point, Render, RenderImage, StatefulInteractiveElement, Styled,
-    StyledImage, UTF16Selection, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, canvas, div, fill, img, point, prelude::FluentBuilder, px, rgba, size, svg,
+    App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, ImageSource, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement, PathBuilder, Pixels, Point, Render, RenderImage,
+    StatefulInteractiveElement, Styled, StyledImage, UTF16Selection, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, fill, img,
+    point, prelude::FluentBuilder, px, rgba, size, svg,
 };
 use image::{Frame, RgbaImage};
 use nookim_platform::capture::{AnnotationShape, AnnotationTool, CapturedScreen, CroppedCapture};
@@ -27,11 +28,15 @@ const SELECTION_BLUE_RING_HEX: u32 = 0x0066_ffe6;
 const HANDLE_HIT_RADIUS: f32 = 10.0;
 const MIN_SELECTION_PX: f32 = 12.0;
 
-const MAIN_TOOLBAR_W: f32 = 358.0;
+const MAIN_TOOLBAR_W: f32 = 414.0;
 const MAIN_TOOLBAR_H: f32 = 34.0;
 const SUBBAR_COLOR_W: f32 = 272.0;
-const SUBBAR_MOSAIC_W: f32 = 88.0;
+const SUBBAR_ARROW_W: f32 = 438.0;
+const SUBBAR_MOSAIC_W: f32 = 198.0;
+const SUBBAR_PICKER_W: f32 = 186.0;
 const SUBBAR_H: f32 = 28.0;
+const SNAP_TOLERANCE_PX: f32 = 6.0;
+const TOAST_DURATION: std::time::Duration = std::time::Duration::from_millis(1400);
 const OUT_GAP: f32 = 6.0;
 const ROW_GAP: f32 = 4.0;
 const EDGE_PAD: f32 = 6.0;
@@ -84,6 +89,22 @@ impl SizePreset {
             Self::Small => 7.0,
             Self::Medium => 12.0,
             Self::Large => 20.0,
+        }
+    }
+
+    fn blur_radius_logical(self) -> f32 {
+        match self {
+            Self::Small => 5.0,
+            Self::Medium => 9.0,
+            Self::Large => 14.0,
+        }
+    }
+
+    fn step_radius_logical(self) -> f32 {
+        match self {
+            Self::Small => 11.0,
+            Self::Medium => 13.5,
+            Self::Large => 16.5,
         }
     }
 }
@@ -378,6 +399,8 @@ enum LogicalAnnotation {
         y1: f32,
         color: [u8; 4],
         stroke: f32,
+        head: bool,
+        dashed: bool,
     },
     Pen {
         points: Vec<(f32, f32)>,
@@ -398,6 +421,26 @@ enum LogicalAnnotation {
         y1: f32,
         cell: f32,
     },
+    Blur {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+    },
+    Step {
+        x: f32,
+        y: f32,
+        number: u32,
+        color: [u8; 4],
+        radius: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SnapGuide {
+    Vertical(f32),
+    Horizontal(f32),
 }
 
 impl LogicalAnnotation {
@@ -440,6 +483,8 @@ impl LogicalAnnotation {
                 y1,
                 color,
                 stroke,
+                head,
+                dashed,
             } => Self::Arrow {
                 x0: x0 + dx,
                 y0: y0 + dy,
@@ -447,6 +492,8 @@ impl LogicalAnnotation {
                 y1: y1 + dy,
                 color,
                 stroke,
+                head,
+                dashed,
             },
             Self::Pen {
                 ref points,
@@ -482,6 +529,32 @@ impl LogicalAnnotation {
                 x1: x1 + dx,
                 y1: y1 + dy,
                 cell,
+            },
+            Self::Blur {
+                x0,
+                y0,
+                x1,
+                y1,
+                radius,
+            } => Self::Blur {
+                x0: x0 + dx,
+                y0: y0 + dy,
+                x1: x1 + dx,
+                y1: y1 + dy,
+                radius,
+            },
+            Self::Step {
+                x,
+                y,
+                number,
+                color,
+                radius,
+            } => Self::Step {
+                x: x + dx,
+                y: y + dy,
+                number,
+                color,
+                radius,
             },
         }
     }
@@ -539,11 +612,18 @@ pub struct CaptureOverlayWindow {
     tool: AnnotationTool,
     color_idx: usize,
     size_preset: SizePreset,
+    line_has_head: bool,
+    line_dashed: bool,
+    mosaic_frosted: bool,
+    picker_rgb_mode: bool,
     drag: DragMode,
     annotations: Vec<LogicalAnnotation>,
+    active_guides: Vec<SnapGuide>,
     editing_text: Option<ActiveTextEdit>,
     text_ime_bounds: Bounds<Pixels>,
     hovered_tip: Option<(&'static str, f32)>,
+    toast: Option<(String, u64)>,
+    toast_gen: u64,
 }
 
 impl Drop for CaptureOverlayWindow {
@@ -584,12 +664,56 @@ impl CaptureOverlayWindow {
             tool: AnnotationTool::Select,
             color_idx: 0,
             size_preset: SizePreset::Medium,
+            line_has_head: true,
+            line_dashed: false,
+            mosaic_frosted: false,
+            picker_rgb_mode: false,
             drag: DragMode::None,
             annotations: Vec::new(),
+            active_guides: Vec::new(),
             editing_text: None,
             text_ime_bounds: Bounds::default(),
             hovered_tip: None,
+            toast: None,
+            toast_gen: 0,
         }
+    }
+
+    fn flash_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let token = self.toast_gen;
+        self.toast = Some((msg.into(), token));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_DURATION).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast.as_ref().is_some_and(|(_, t)| *t == token) {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn next_step_number(&self) -> u32 {
+        self.annotations
+            .iter()
+            .filter_map(|a| match *a {
+                LogicalAnnotation::Step { number, .. } => Some(number),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    fn copy_color_at(&mut self, lx: f32, ly: f32, cx: &mut Context<Self>) {
+        let (rgb, _, _) =
+            sample_pixel_rgb(&self.screen, self.natural_width, self.natural_height, lx, ly);
+        let formatted = format_picked_color(rgb, self.picker_rgb_mode);
+        cx.write_to_clipboard(ClipboardItem::new_string(formatted.clone()));
+        self.flash_toast(format!("已复制 {formatted}"), cx);
     }
 
     fn current_color_rgba(&self, tool: AnnotationTool) -> [u8; 4] {
@@ -799,6 +923,8 @@ impl CaptureOverlayWindow {
                     y1,
                     color,
                     stroke,
+                    head,
+                    dashed,
                 } => AnnotationShape::Arrow {
                     x0: x0 * sx,
                     y0: y0 * sy,
@@ -806,6 +932,8 @@ impl CaptureOverlayWindow {
                     y1: y1 * sy,
                     color,
                     stroke_px: (stroke * sx).max(2.0),
+                    head,
+                    dashed,
                 },
                 LogicalAnnotation::Pen {
                     ref points,
@@ -841,6 +969,32 @@ impl CaptureOverlayWindow {
                     x1: x1 * sx,
                     y1: y1 * sy,
                     block_px: (cell * sx).round().max(6.0) as u32,
+                },
+                LogicalAnnotation::Blur {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    radius,
+                } => AnnotationShape::Blur {
+                    x0: x0 * sx,
+                    y0: y0 * sy,
+                    x1: x1 * sx,
+                    y1: y1 * sy,
+                    radius_px: (radius * sx).round().clamp(3.0, 40.0) as u32,
+                },
+                LogicalAnnotation::Step {
+                    x,
+                    y,
+                    number,
+                    color,
+                    radius,
+                } => AnnotationShape::Step {
+                    x: x * sx,
+                    y: y * sy,
+                    number,
+                    color,
+                    radius_px: (radius * sx).max(10.0),
                 },
             })
             .collect();
@@ -897,6 +1051,7 @@ impl CaptureOverlayWindow {
             self.color_idx = 2;
         }
         self.tool = next_tool;
+        self.active_guides.clear();
         cx.notify();
     }
 
@@ -981,6 +1136,11 @@ impl CaptureOverlayWindow {
         let px_y = f32::from(event.position.y).clamp(0.0, self.natural_height);
         self.cursor_pos = Some((px_x, px_y));
 
+        if self.tool == AnnotationTool::Picker {
+            self.copy_color_at(px_x, px_y, cx);
+            return;
+        }
+
         if let Some(sel) = self.selection {
             let had_active_text = self.editing_text.is_some();
             if had_active_text {
@@ -1056,15 +1216,41 @@ impl CaptureOverlayWindow {
                         cx.notify();
                         return;
                     }
+                    AnnotationTool::Step => {
+                        let (anchors_x, anchors_y) = collect_snap_anchors(sel, &self.annotations);
+                        let (snapped, guides) =
+                            snap_point_to_guides((px_x, px_y), &anchors_x, &anchors_y, SNAP_TOLERANCE_PX);
+                        let number = self.next_step_number();
+                        let radius = self.size_preset.step_radius_logical();
+                        self.annotations.push(LogicalAnnotation::Step {
+                            x: snapped.0.clamp(sel.x + radius, (sel.right() - radius).max(sel.x)),
+                            y: snapped.1.clamp(sel.y + radius, (sel.bottom() - radius).max(sel.y)),
+                            number,
+                            color: self.current_color_rgba(AnnotationTool::Step),
+                            radius,
+                        });
+                        self.active_guides = guides;
+                        cx.notify();
+                        return;
+                    }
+                    AnnotationTool::Picker => {
+                        self.copy_color_at(px_x, px_y, cx);
+                        return;
+                    }
                     AnnotationTool::Rect
                     | AnnotationTool::Ellipse
                     | AnnotationTool::Arrow
                     | AnnotationTool::Mosaic => {
+                        let (anchors_x, anchors_y) = collect_snap_anchors(sel, &self.annotations);
+                        let (snapped_start, guides) =
+                            snap_point_to_guides((px_x, px_y), &anchors_x, &anchors_y, SNAP_TOLERANCE_PX);
+                        self.active_guides = guides;
                         self.drag = DragMode::AnnotatingShape {
                             tool: self.tool,
-                            start: (px_x, px_y),
-                            current: (px_x, px_y),
+                            start: snapped_start,
+                            current: snapped_start,
                         };
+                        cx.notify();
                         return;
                     }
                 }
@@ -1099,14 +1285,30 @@ impl CaptureOverlayWindow {
 
         match self.drag.clone() {
             DragMode::None => {
-                if self.selection.is_none() {
+                if self.tool == AnnotationTool::Picker {
+                    self.active_guides.clear();
+                    cx.notify();
+                } else if self.tool == AnnotationTool::Step
+                    && let Some(sel) = self.selection
+                    && sel.contains(px_x, px_y)
+                {
+                    let (anchors_x, anchors_y) = collect_snap_anchors(sel, &self.annotations);
+                    let (_pt, guides) =
+                        snap_point_to_guides((px_x, px_y), &anchors_x, &anchors_y, SNAP_TOLERANCE_PX);
+                    self.active_guides = guides;
+                    cx.notify();
+                } else if self.selection.is_none() {
                     let next_det = self.detect_window_at(px_x, px_y);
                     if next_det != self.hover_detected {
                         self.hover_detected = next_det;
                         cx.notify();
                     }
-                } else if self.current_cursor_style() != prev_cursor {
-                    cx.notify();
+                } else {
+                    let had_guides = !self.active_guides.is_empty();
+                    self.active_guides.clear();
+                    if had_guides || self.current_cursor_style() != prev_cursor {
+                        cx.notify();
+                    }
                 }
             }
             DragMode::PendingSelect { start, .. } => {
@@ -1203,7 +1405,7 @@ impl CaptureOverlayWindow {
                 cx.notify();
             }
             DragMode::AnnotatingShape { tool, start, .. } => {
-                let (cx_clamped, cy_clamped) = if let Some(sel) = self.selection {
+                let raw = if let Some(sel) = self.selection {
                     (
                         px_x.clamp(sel.x, sel.right()),
                         px_y.clamp(sel.y, sel.bottom()),
@@ -1211,10 +1413,62 @@ impl CaptureOverlayWindow {
                 } else {
                     (px_x, px_y)
                 };
+                let shift = event.modifiers.shift;
+                let (next_pt, guides) = if let Some(sel) = self.selection {
+                    match tool {
+                        AnnotationTool::Arrow if shift => {
+                            let snapped = snap_arrow_endpoint(start, raw);
+                            (
+                                (
+                                    snapped.0.clamp(sel.x, sel.right()),
+                                    snapped.1.clamp(sel.y, sel.bottom()),
+                                ),
+                                vec![],
+                            )
+                        }
+                        AnnotationTool::Rect | AnnotationTool::Ellipse if shift => {
+                            let snapped = snap_square_corner(start, raw);
+                            (
+                                (
+                                    snapped.0.clamp(sel.x, sel.right()),
+                                    snapped.1.clamp(sel.y, sel.bottom()),
+                                ),
+                                vec![],
+                            )
+                        }
+                        AnnotationTool::Arrow
+                        | AnnotationTool::Rect
+                        | AnnotationTool::Ellipse => {
+                            let (anchors_x, anchors_y) =
+                                collect_snap_anchors(sel, &self.annotations);
+                            let (mut pt, mut g) = snap_point_to_guides(
+                                raw,
+                                &anchors_x,
+                                &anchors_y,
+                                SNAP_TOLERANCE_PX,
+                            );
+                            if tool == AnnotationTool::Arrow {
+                                if (pt.0 - start.0).abs() <= SNAP_TOLERANCE_PX {
+                                    pt.0 = start.0;
+                                    g.push(SnapGuide::Vertical(start.0));
+                                }
+                                if (pt.1 - start.1).abs() <= SNAP_TOLERANCE_PX {
+                                    pt.1 = start.1;
+                                    g.push(SnapGuide::Horizontal(start.1));
+                                }
+                            }
+                            (pt, g)
+                        }
+                        _ => (raw, vec![]),
+                    }
+                } else {
+                    (raw, vec![])
+                };
+                self.active_guides = guides;
                 self.drag = DragMode::AnnotatingShape {
                     tool,
                     start,
-                    current: (cx_clamped, cy_clamped),
+                    current: next_pt,
                 };
                 cx.notify();
             }
@@ -1318,6 +1572,15 @@ impl CaptureOverlayWindow {
                             y1: current.1,
                             color,
                             stroke,
+                            head: self.line_has_head,
+                            dashed: self.line_dashed,
+                        },
+                        AnnotationTool::Mosaic if self.mosaic_frosted => LogicalAnnotation::Blur {
+                            x0: start.0,
+                            y0: start.1,
+                            x1: current.0,
+                            y1: current.1,
+                            radius: self.size_preset.blur_radius_logical(),
                         },
                         AnnotationTool::Mosaic => LogicalAnnotation::Mosaic {
                             x0: start.0,
@@ -1330,6 +1593,7 @@ impl CaptureOverlayWindow {
                     };
                     self.annotations.push(ann);
                 }
+                self.active_guides.clear();
                 self.drag = DragMode::None;
                 cx.notify();
             }
@@ -1388,13 +1652,28 @@ impl CaptureOverlayWindow {
         let step = if shift { 10.0 } else { 1.0 };
         match key {
             "escape" => {
-                self.close_and_release(window);
+                if self.tool == AnnotationTool::Picker && self.selection.is_some() {
+                    self.tool = AnnotationTool::Select;
+                    self.active_guides.clear();
+                    cx.notify();
+                } else {
+                    self.close_and_release(window);
+                }
             }
             "enter" => {
                 self.finish_copy(window);
             }
             "c" if ctrl => {
                 self.finish_copy(window);
+            }
+            "c" => {
+                if let Some((lx, ly)) = self.cursor_pos {
+                    self.copy_color_at(lx, ly, cx);
+                }
+            }
+            "shift" if self.tool == AnnotationTool::Picker => {
+                self.picker_rgb_mode = !self.picker_rgb_mode;
+                cx.notify();
             }
             "s" if ctrl => {
                 self.finish_save(window);
@@ -1407,6 +1686,7 @@ impl CaptureOverlayWindow {
             }
             "v" => {
                 self.tool = AnnotationTool::Select;
+                self.active_guides.clear();
                 cx.notify();
             }
             "1" => self.set_tool(AnnotationTool::Rect, cx),
@@ -1416,6 +1696,8 @@ impl CaptureOverlayWindow {
             "5" => self.set_tool(AnnotationTool::Pen, cx),
             "t" | "6" => self.set_tool(AnnotationTool::Text, cx),
             "m" | "7" => self.set_tool(AnnotationTool::Mosaic, cx),
+            "n" | "8" => self.set_tool(AnnotationTool::Step, cx),
+            "i" | "9" => self.set_tool(AnnotationTool::Picker, cx),
             "up" => self.nudge_selection(0.0, -step, cx),
             "down" => self.nudge_selection(0.0, step, cx),
             "left" => self.nudge_selection(-step, 0.0, cx),
@@ -1461,7 +1743,18 @@ impl CaptureOverlayWindow {
                             y1: current.1,
                             color,
                             stroke,
+                            head: self.line_has_head,
+                            dashed: self.line_dashed,
                         }),
+                        AnnotationTool::Mosaic if self.mosaic_frosted => {
+                            all.push(LogicalAnnotation::Blur {
+                                x0: start.0,
+                                y0: start.1,
+                                x1: current.0,
+                                y1: current.1,
+                                radius: self.size_preset.blur_radius_logical(),
+                            })
+                        }
                         AnnotationTool::Mosaic => all.push(LogicalAnnotation::Mosaic {
                             x0: start.0,
                             y0: start.1,
@@ -1766,6 +2059,8 @@ impl Render for CaptureOverlayWindow {
         // 3) 常驻矢量标注画布层（始终保持挂载以固定节点树层级，马赛克直接采样真实像素色彩零灰格闪烁）
         let shapes_for_canvas = all_annotations.clone();
         let screen_for_mosaic = self.screen.clone();
+        let guides_for_canvas = self.active_guides.clone();
+        let sel_for_guides = self.selection;
         root = root.child(
             div().id("capture-vector-layer").absolute().inset_0().child(
                 canvas(
@@ -1781,46 +2076,106 @@ impl Render for CaptureOverlayWindow {
                                 window,
                             );
                         }
+                        if !guides_for_canvas.is_empty()
+                            && let Some(sel) = sel_for_guides
+                        {
+                            let ox = f32::from(bounds.origin.x);
+                            let oy = f32::from(bounds.origin.y);
+                            for g in &guides_for_canvas {
+                                match *g {
+                                    SnapGuide::Vertical(gx) => {
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(px(ox + gx - 0.5), px(oy + sel.y)),
+                                                size(px(1.0), px(sel.h)),
+                                            ),
+                                            rgba(0x06b6d4cc),
+                                        ));
+                                    }
+                                    SnapGuide::Horizontal(gy) => {
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(px(ox + sel.x), px(oy + gy - 0.5)),
+                                                size(px(sel.w), px(1.0)),
+                                            ),
+                                            rgba(0x06b6d4cc),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     },
                 )
                 .size_full(),
             ),
         );
 
-        // 已提交的高饱和加粗文字标注层
         let mut text_layer = div().id("capture-text-layer").absolute().inset_0();
         for ann in &all_annotations {
-            if let LogicalAnnotation::Text {
-                x,
-                y,
-                ref text,
-                color,
-                font_size,
-            } = *ann
-            {
-                let hex = rgba_array_to_hex(color);
-                let mut text_col = div()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .flex()
-                    .flex_col()
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(font_size))
-                    .line_height(px(font_size * 1.28))
-                    .text_color(rgba(hex));
-                for line in text.split('\n') {
-                    text_col = text_col.child(
+            match *ann {
+                LogicalAnnotation::Text {
+                    x,
+                    y,
+                    ref text,
+                    color,
+                    font_size,
+                } => {
+                    let hex = rgba_array_to_hex(color);
+                    let mut text_col = div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .flex()
+                        .flex_col()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(font_size))
+                        .line_height(px(font_size * 1.28))
+                        .text_color(rgba(hex));
+                    for line in text.split('\n') {
+                        text_col = text_col.child(
+                            div()
+                                .whitespace_nowrap()
+                                .child(if line.is_empty() {
+                                    " ".to_string()
+                                } else {
+                                    line.to_string()
+                                }),
+                        );
+                    }
+                    text_layer = text_layer.child(text_col);
+                }
+                LogicalAnnotation::Step {
+                    x,
+                    y,
+                    number,
+                    color,
+                    radius,
+                } => {
+                    let d = radius * 2.0;
+                    let hex = rgba_array_to_hex(color);
+                    let is_light = color[0] > 235 && color[1] > 235 && color[2] > 235;
+                    let fg = if is_light { 0x1118_27ff } else { 0xffff_ffff };
+                    text_layer = text_layer.child(
                         div()
-                            .whitespace_nowrap()
-                            .child(if line.is_empty() {
-                                " ".to_string()
-                            } else {
-                                line.to_string()
-                            }),
+                            .absolute()
+                            .left(px(x - radius))
+                            .top(px(y - radius))
+                            .w(px(d))
+                            .h(px(d))
+                            .rounded(px(radius))
+                            .bg(rgba(hex))
+                            .border_2()
+                            .border_color(rgba(0xffff_ffff))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px((radius * 1.05).max(11.0)))
+                            .text_color(rgba(fg))
+                            .child(number.to_string()),
                     );
                 }
-                text_layer = text_layer.child(text_col);
+                _ => {}
             }
         }
         root = root.child(text_layer);
@@ -1927,10 +2282,11 @@ impl Render for CaptureOverlayWindow {
             );
 
             let has_subbar = self.tool != AnnotationTool::Select;
-            let sub_w = if self.tool == AnnotationTool::Mosaic {
-                SUBBAR_MOSAIC_W
-            } else {
-                SUBBAR_COLOR_W
+            let sub_w = match self.tool {
+                AnnotationTool::Arrow => SUBBAR_ARROW_W,
+                AnnotationTool::Mosaic => SUBBAR_MOSAIC_W,
+                AnnotationTool::Picker => SUBBAR_PICKER_W,
+                _ => SUBBAR_COLOR_W,
             };
             let layout = compute_toolbar_layout(sel, vw, vh, has_subbar, sub_w);
 
@@ -2119,7 +2475,7 @@ impl Render for CaptureOverlayWindow {
                     .child(self.icon_btn(
                         "tool-mosaic",
                         "icons/mosaic.svg",
-                        "马赛克 (M)",
+                        "马赛克 / 毛玻璃 (M)",
                         btn_center(6, 0),
                         IconBtnKind::Tool(active_tool == AnnotationTool::Mosaic),
                         cx.listener(|this, _ev, _w, cx| {
@@ -2128,12 +2484,36 @@ impl Render for CaptureOverlayWindow {
                         }),
                         cx,
                     ))
+                    .child(self.icon_btn(
+                        "tool-step",
+                        "icons/step.svg",
+                        "序号标记 (8)",
+                        btn_center(7, 0),
+                        IconBtnKind::Tool(active_tool == AnnotationTool::Step),
+                        cx.listener(|this, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            this.set_tool(AnnotationTool::Step, cx);
+                        }),
+                        cx,
+                    ))
+                    .child(self.icon_btn(
+                        "tool-picker",
+                        "icons/pipette.svg",
+                        "取色器 (I · C复制)",
+                        btn_center(8, 0),
+                        IconBtnKind::Tool(active_tool == AnnotationTool::Picker),
+                        cx.listener(|this, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            this.set_tool(AnnotationTool::Picker, cx);
+                        }),
+                        cx,
+                    ))
                     .child(toolbar_divider())
                     .child(self.icon_btn(
                         "tool-undo",
                         "icons/undo.svg",
                         undo_tip,
-                        btn_center(7, 1),
+                        btn_center(9, 1),
                         if has_undo {
                             IconBtnKind::Normal
                         } else {
@@ -2150,7 +2530,7 @@ impl Render for CaptureOverlayWindow {
                         "act-pin",
                         "icons/pin.svg",
                         "钉图到桌面 (P)",
-                        btn_center(8, 2),
+                        btn_center(10, 2),
                         IconBtnKind::Normal,
                         cx.listener(|this, _ev, window, cx| {
                             cx.stop_propagation();
@@ -2162,7 +2542,7 @@ impl Render for CaptureOverlayWindow {
                         "act-save",
                         "icons/save.svg",
                         save_tip,
-                        btn_center(9, 2),
+                        btn_center(11, 2),
                         IconBtnKind::Normal,
                         cx.listener(|this, _ev, window, cx| {
                             cx.stop_propagation();
@@ -2174,7 +2554,7 @@ impl Render for CaptureOverlayWindow {
                         "act-cancel",
                         "icons/x.svg",
                         "取消截屏 (Esc)",
-                        btn_center(10, 2),
+                        btn_center(12, 2),
                         IconBtnKind::Normal,
                         cx.listener(|this, _ev, window, cx| {
                             cx.stop_propagation();
@@ -2186,7 +2566,7 @@ impl Render for CaptureOverlayWindow {
                         "act-copy",
                         "icons/check.svg",
                         "完成并复制 (Enter)",
-                        btn_center(11, 2),
+                        btn_center(13, 2),
                         IconBtnKind::Primary,
                         cx.listener(|this, _ev, window, cx| {
                             cx.stop_propagation();
@@ -2206,8 +2586,8 @@ impl Render for CaptureOverlayWindow {
                         .h(px(SUBBAR_H))
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
-                        .px(px(8.0))
+                        .gap(px(4.0))
+                        .px(px(7.0))
                         .rounded(px(8.0))
                         .bg(rgba(0x10141cf4))
                         .border_1()
@@ -2221,87 +2601,207 @@ impl Render for CaptureOverlayWindow {
                             }),
                         );
 
-                    let sizes = [
-                        ("size-s", SizePreset::Small, 5.5f32),
-                        ("size-m", SizePreset::Medium, 8.5f32),
-                        ("size-l", SizePreset::Large, 11.5f32),
-                    ];
-                    for (sid, preset, dot_px) in sizes {
-                        let selected = self.size_preset == preset;
-                        sub = sub.child(
-                            div()
-                                .id(sid)
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .rounded(px(5.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .bg(if selected {
-                                    rgba(0x0066ff38)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .hover(|s| s.bg(rgba(0xffffff18)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, _w, cx| {
-                                        cx.stop_propagation();
-                                        this.set_size_preset(preset, cx);
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(dot_px))
-                                        .h(px(dot_px))
-                                        .rounded(px(dot_px))
-                                        .bg(if selected {
-                                            rgba(0x38bdf8ff)
-                                        } else {
-                                            rgba(0xe2e8f0ff)
-                                        }),
-                                ),
-                        );
+                    if active_tool == AnnotationTool::Arrow {
+                        let has_head = self.line_has_head;
+                        let is_dashed = self.line_dashed;
+                        sub = sub
+                            .child(subbar_mode_pill(
+                                "mode-arrow",
+                                "箭头",
+                                has_head,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.line_has_head = true;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(subbar_mode_pill(
+                                "mode-line",
+                                "直线",
+                                !has_head,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.line_has_head = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toolbar_divider())
+                            .child(subbar_mode_pill(
+                                "mode-solid",
+                                "实线",
+                                !is_dashed,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.line_dashed = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(subbar_mode_pill(
+                                "mode-dashed",
+                                "虚线",
+                                is_dashed,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.line_dashed = true;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toolbar_divider());
+                    } else if active_tool == AnnotationTool::Mosaic {
+                        let frosted = self.mosaic_frosted;
+                        sub = sub
+                            .child(subbar_mode_pill(
+                                "mode-mosaic-grid",
+                                "马赛克",
+                                !frosted,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.mosaic_frosted = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(subbar_mode_pill(
+                                "mode-mosaic-blur",
+                                "毛玻璃",
+                                frosted,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.mosaic_frosted = true;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toolbar_divider());
+                    } else if active_tool == AnnotationTool::Picker {
+                        let rgb_mode = self.picker_rgb_mode;
+                        let (rgb, _, _) = self
+                            .cursor_pos
+                            .map(|(lx, ly)| sample_pixel_rgb(&self.screen, vw, vh, lx, ly))
+                            .unwrap_or(([0, 0, 0], 0, 0));
+                        let hex_bg = rgba_array_to_hex([rgb[0], rgb[1], rgb[2], 0xFF]);
+                        let label = format_picked_color(rgb, rgb_mode);
+                        sub = sub
+                            .child(subbar_mode_pill(
+                                "mode-pick-hex",
+                                "HEX",
+                                !rgb_mode,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.picker_rgb_mode = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(subbar_mode_pill(
+                                "mode-pick-rgb",
+                                "RGB",
+                                rgb_mode,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.picker_rgb_mode = true;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toolbar_divider())
+                            .child(
+                                div()
+                                    .w(px(12.0))
+                                    .h(px(12.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgba(hex_bg))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff60)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgba(0xf8fafcff))
+                                    .whitespace_nowrap()
+                                    .child(label),
+                            );
                     }
 
-                    if active_tool != AnnotationTool::Mosaic {
-                        sub = sub.child(toolbar_divider());
-                        for (c_idx, &(_, hex, _)) in ANNOTATION_PALETTE.iter().enumerate() {
-                            let is_cur = self.color_idx == c_idx;
+                    if active_tool != AnnotationTool::Picker {
+                        let sizes = [
+                            ("size-s", SizePreset::Small, 5.5f32),
+                            ("size-m", SizePreset::Medium, 8.5f32),
+                            ("size-l", SizePreset::Large, 11.5f32),
+                        ];
+                        for (sid, preset, dot_px) in sizes {
+                            let selected = self.size_preset == preset;
                             sub = sub.child(
                                 div()
-                                    .id(("swatch", c_idx))
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(9.0))
+                                    .id(sid)
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .border_2()
-                                    .border_color(if is_cur {
-                                        rgba(0xffffffff)
+                                    .bg(if selected {
+                                        rgba(0x0066ff38)
                                     } else {
                                         rgba(0x00000000)
                                     })
+                                    .hover(|s| s.bg(rgba(0xffffff18)))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _ev, _w, cx| {
                                             cx.stop_propagation();
-                                            this.set_color(c_idx, cx);
+                                            this.set_size_preset(preset, cx);
                                         }),
                                     )
                                     .child(
                                         div()
-                                            .w(px(12.5))
-                                            .h(px(12.5))
-                                            .rounded(px(6.25))
-                                            .bg(rgba(hex))
-                                            .border_1()
-                                            .border_color(rgba(0xffffff40)),
+                                            .w(px(dot_px))
+                                            .h(px(dot_px))
+                                            .rounded(px(dot_px))
+                                            .bg(if selected {
+                                                rgba(0x38bdf8ff)
+                                            } else {
+                                                rgba(0xe2e8f0ff)
+                                            }),
                                     ),
                             );
+                        }
+
+                        if active_tool != AnnotationTool::Mosaic {
+                            sub = sub.child(toolbar_divider());
+                            for (c_idx, &(_, hex, _)) in ANNOTATION_PALETTE.iter().enumerate() {
+                                let is_cur = self.color_idx == c_idx;
+                                sub = sub.child(
+                                    div()
+                                        .id(("swatch", c_idx))
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .rounded(px(9.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .border_2()
+                                        .border_color(if is_cur {
+                                            rgba(0xffffffff)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.set_color(c_idx, cx);
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(12.5))
+                                                .h(px(12.5))
+                                                .rounded(px(6.25))
+                                                .bg(rgba(hex))
+                                                .border_1()
+                                                .border_color(rgba(0xffffff40)),
+                                        ),
+                                );
+                            }
                         }
                     }
 
@@ -2340,6 +2840,152 @@ impl Render for CaptureOverlayWindow {
                     );
                 }
             }
+        }
+
+        if self.tool == AnnotationTool::Picker
+            && let Some((cx_l, cy_l)) = self.cursor_pos
+        {
+            let loupe_w = 132.0f32;
+            let loupe_h = 152.0f32;
+            let lx = if cx_l + 18.0 + loupe_w <= vw - EDGE_PAD {
+                cx_l + 18.0
+            } else {
+                (cx_l - 18.0 - loupe_w).max(EDGE_PAD)
+            };
+            let ly = if cy_l + 18.0 + loupe_h <= vh - EDGE_PAD {
+                cy_l + 18.0
+            } else {
+                (cy_l - 18.0 - loupe_h).max(EDGE_PAD)
+            };
+            let (rgb, phys_x, phys_y) = sample_pixel_rgb(&self.screen, vw, vh, cx_l, cy_l);
+            let hex_bg = rgba_array_to_hex([rgb[0], rgb[1], rgb[2], 0xFF]);
+            let label = format_picked_color(rgb, self.picker_rgb_mode);
+            let screen_for_loupe = self.screen.clone();
+            let grid_px = 11i32;
+            let cell_sz = 10.0f32;
+            let grid_total = grid_px as f32 * cell_sz;
+
+            root = root.child(
+                div()
+                    .id("capture-color-loupe")
+                    .absolute()
+                    .left(px(lx))
+                    .top(px(ly))
+                    .w(px(loupe_w))
+                    .p(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(rgba(0x0f1218f5))
+                    .border_1()
+                    .border_color(rgba(0xe2e8f030))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div().w(px(grid_total)).h(px(grid_total)).rounded(px(5.0)).overflow_hidden().border_1().border_color(rgba(0xe2e8f040)).child(
+                            canvas(
+                                move |_b, _w, _c| {},
+                                move |bounds, _, window, _cx| {
+                                    let ox = f32::from(bounds.origin.x);
+                                    let oy = f32::from(bounds.origin.y);
+                                    let half = grid_px / 2;
+                                    for gy in 0..grid_px {
+                                        for gx in 0..grid_px {
+                                            let sx = (phys_x as i32 + (gx - half))
+                                                .clamp(0, screen_for_loupe.width.saturating_sub(1) as i32)
+                                                as usize;
+                                            let sy = (phys_y as i32 + (gy - half))
+                                                .clamp(0, screen_for_loupe.height.saturating_sub(1) as i32)
+                                                as usize;
+                                            let idx = (sy * screen_for_loupe.width as usize + sx) * 4;
+                                            let col = if idx + 2 < screen_for_loupe.rgba.len() {
+                                                rgba_array_to_hex([
+                                                    screen_for_loupe.rgba[idx],
+                                                    screen_for_loupe.rgba[idx + 1],
+                                                    screen_for_loupe.rgba[idx + 2],
+                                                    0xFF,
+                                                ])
+                                            } else {
+                                                0x0000_00ff
+                                            };
+                                            window.paint_quad(fill(
+                                                Bounds::new(
+                                                    point(px(ox + gx as f32 * cell_sz), px(oy + gy as f32 * cell_sz)),
+                                                    size(px(cell_sz + 0.2), px(cell_sz + 0.2)),
+                                                ),
+                                                rgba(col),
+                                            ));
+                                        }
+                                    }
+                                    let cx0 = ox + half as f32 * cell_sz;
+                                    let cy0 = oy + half as f32 * cell_sz;
+                                    let mut ring = PathBuilder::stroke(px(1.5));
+                                    ring.move_to(point(px(cx0), px(cy0)));
+                                    ring.line_to(point(px(cx0 + cell_sz), px(cy0)));
+                                    ring.line_to(point(px(cx0 + cell_sz), px(cy0 + cell_sz)));
+                                    ring.line_to(point(px(cx0), px(cy0 + cell_sz)));
+                                    ring.close();
+                                    if let Ok(path) = ring.build() {
+                                        window.paint_path(path, rgba(0x38bdf8ff));
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .w(px(12.0))
+                                    .h(px(12.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgba(hex_bg))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff60)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgba(0xf8fafcff))
+                                    .whitespace_nowrap()
+                                    .child(label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgba(0x94a3b8ff))
+                            .whitespace_nowrap()
+                            .child(format!("({phys_x}, {phys_y}) · C 复制")),
+                    ),
+            );
+        }
+
+        if let Some((ref msg, _)) = self.toast {
+            root = root.child(
+                div()
+                    .id("capture-toast")
+                    .absolute()
+                    .left(px((vw * 0.5 - 80.0).max(EDGE_PAD)))
+                    .top(px(28.0))
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(rgba(0x0f1218f5))
+                    .border_1()
+                    .border_color(rgba(0x38bdf880))
+                    .text_size(px(11.5))
+                    .text_color(rgba(0xf8fafcff))
+                    .whitespace_nowrap()
+                    .child(msg.clone()),
+            );
         }
 
         root
@@ -2431,6 +3077,209 @@ impl CaptureOverlayWindow {
                     .text_color(icon_color),
             )
     }
+}
+
+fn subbar_mode_pill(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(20.0))
+        .px(px(7.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(10.5))
+        .whitespace_nowrap()
+        .bg(if active {
+            rgba(0x0066ff38)
+        } else {
+            rgba(0x00000000)
+        })
+        .text_color(if active {
+            rgba(0x7dd3fcff)
+        } else {
+            rgba(0xcbd5e1ff)
+        })
+        .hover(|s| s.bg(rgba(0xffffff18)))
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label)
+}
+
+fn snap_arrow_endpoint(start: (f32, f32), raw: (f32, f32)) -> (f32, f32) {
+    let dx = raw.0 - start.0;
+    let dy = raw.1 - start.1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1.0 {
+        return raw;
+    }
+    let angle = dy.atan2(dx);
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (angle / step).round() * step;
+    (start.0 + len * snapped.cos(), start.1 + len * snapped.sin())
+}
+
+fn snap_square_corner(start: (f32, f32), raw: (f32, f32)) -> (f32, f32) {
+    let dx = raw.0 - start.0;
+    let dy = raw.1 - start.1;
+    let side = dx.abs().max(dy.abs());
+    (
+        start.0 + if dx >= 0.0 { side } else { -side },
+        start.1 + if dy >= 0.0 { side } else { -side },
+    )
+}
+
+fn collect_snap_anchors(sel: LogicalRect, annotations: &[LogicalAnnotation]) -> (Vec<f32>, Vec<f32>) {
+    let mut xs = vec![sel.x + sel.w * 0.5];
+    let mut ys = vec![sel.y + sel.h * 0.5];
+    for ann in annotations {
+        match *ann {
+            LogicalAnnotation::Rect { x0, y0, x1, y1, .. }
+            | LogicalAnnotation::Ellipse { x0, y0, x1, y1, .. } => {
+                xs.extend([x0, x1, (x0 + x1) * 0.5]);
+                ys.extend([y0, y1, (y0 + y1) * 0.5]);
+            }
+            LogicalAnnotation::Arrow { x0, y0, x1, y1, .. } => {
+                xs.extend([x0, x1]);
+                ys.extend([y0, y1]);
+            }
+            LogicalAnnotation::Step { x, y, .. } => {
+                xs.push(x);
+                ys.push(y);
+            }
+            _ => {}
+        }
+    }
+    (xs, ys)
+}
+
+fn snap_point_to_guides(
+    pt: (f32, f32),
+    anchors_x: &[f32],
+    anchors_y: &[f32],
+    tol: f32,
+) -> ((f32, f32), Vec<SnapGuide>) {
+    let mut sx = pt.0;
+    let mut sy = pt.1;
+    let mut guides = Vec::new();
+    let mut best_dx = tol + 0.01;
+    let mut snapped_x = None;
+    for &ax in anchors_x {
+        let d = (pt.0 - ax).abs();
+        if d <= tol && d < best_dx {
+            best_dx = d;
+            snapped_x = Some(ax);
+        }
+    }
+    if let Some(ax) = snapped_x {
+        sx = ax;
+        guides.push(SnapGuide::Vertical(ax));
+    }
+    let mut best_dy = tol + 0.01;
+    let mut snapped_y = None;
+    for &ay in anchors_y {
+        let d = (pt.1 - ay).abs();
+        if d <= tol && d < best_dy {
+            best_dy = d;
+            snapped_y = Some(ay);
+        }
+    }
+    if let Some(ay) = snapped_y {
+        sy = ay;
+        guides.push(SnapGuide::Horizontal(ay));
+    }
+    ((sx, sy), guides)
+}
+
+fn sample_pixel_rgb(
+    screen: &CapturedScreen,
+    vw: f32,
+    vh: f32,
+    lx: f32,
+    ly: f32,
+) -> ([u8; 3], u32, u32) {
+    if screen.width == 0 || screen.height == 0 || screen.rgba.len() < 4 {
+        return ([0, 0, 0], 0, 0);
+    }
+    let px_x = (lx * screen.width as f32 / vw.max(1.0))
+        .round()
+        .clamp(0.0, (screen.width - 1) as f32) as u32;
+    let px_y = (ly * screen.height as f32 / vh.max(1.0))
+        .round()
+        .clamp(0.0, (screen.height - 1) as f32) as u32;
+    let idx = ((px_y * screen.width + px_x) * 4) as usize;
+    if idx + 2 < screen.rgba.len() {
+        (
+            [screen.rgba[idx], screen.rgba[idx + 1], screen.rgba[idx + 2]],
+            px_x,
+            px_y,
+        )
+    } else {
+        ([0, 0, 0], px_x, px_y)
+    }
+}
+
+fn format_picked_color(rgb: [u8; 3], rgb_mode: bool) -> String {
+    if rgb_mode {
+        format!("rgb({}, {}, {})", rgb[0], rgb[1], rgb[2])
+    } else {
+        format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+    }
+}
+
+fn sample_blurred_block_hex(
+    screen: &CapturedScreen,
+    vw: f32,
+    vh: f32,
+    lx0: f32,
+    ly0: f32,
+    lx1: f32,
+    ly1: f32,
+    radius: f32,
+) -> u32 {
+    if screen.width == 0 || screen.height == 0 || screen.rgba.len() < 4 {
+        return 0x3341_55ff;
+    }
+    let sx = screen.width as f32 / vw.max(1.0);
+    let sy = screen.height as f32 / vh.max(1.0);
+    let cx = ((lx0 + lx1) * 0.5) * sx;
+    let cy = ((ly0 + ly1) * 0.5) * sy;
+    let rad = (radius * sx).max(4.0);
+    let mut sr = 0u32;
+    let mut sg = 0u32;
+    let mut sb = 0u32;
+    let mut count = 0u32;
+    for oy in [-1.0f32, 0.0, 1.0] {
+        for ox in [-1.0f32, 0.0, 1.0] {
+            let px = (cx + ox * rad)
+                .round()
+                .clamp(0.0, (screen.width - 1) as f32) as u32;
+            let py = (cy + oy * rad)
+                .round()
+                .clamp(0.0, (screen.height - 1) as f32) as u32;
+            let idx = ((py * screen.width + px) * 4) as usize;
+            if idx + 2 < screen.rgba.len() {
+                sr += screen.rgba[idx] as u32;
+                sg += screen.rgba[idx + 1] as u32;
+                sb += screen.rgba[idx + 2] as u32;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return 0x3341_55ff;
+    }
+    rgba_array_to_hex([
+        (sr / count) as u8,
+        (sg / count) as u8,
+        (sb / count) as u8,
+        0xFF,
+    ])
 }
 
 fn toolbar_divider() -> impl IntoElement {
@@ -2555,6 +3404,8 @@ fn paint_annotations_preview(
                 y1,
                 color,
                 stroke,
+                head,
+                dashed,
             } => {
                 let sx = ox + x0;
                 let sy = oy + y0;
@@ -2570,30 +3421,64 @@ fn paint_annotations_preview(
                 let uy = dy / len;
                 let nx = -uy;
                 let ny = ux;
-                let head_len = (stroke * 4.4).clamp(14.0, 28.0).min(len * 0.58);
-                let head_hw = head_len * 0.45;
-                let shaft_ex = ex - ux * (head_len * 0.7);
-                let shaft_ey = ey - uy * (head_len * 0.7);
                 let hex = rgba_array_to_hex(color);
 
-                let mut shaft = PathBuilder::stroke(px(stroke));
-                shaft.move_to(point(px(sx), px(sy)));
-                shaft.line_to(point(px(shaft_ex), px(shaft_ey)));
-                if let Ok(path) = shaft.build() {
-                    window.paint_path(path, rgba(hex));
+                let (shaft_ex, shaft_ey, head_dims) = if head {
+                    let head_len = (stroke * 4.6).clamp(15.0, 34.0).min(len * 0.62);
+                    let head_hw = head_len * 0.38;
+                    let notch_d = head_len * 0.24;
+                    (
+                        ex - ux * (head_len - notch_d),
+                        ey - uy * (head_len - notch_d),
+                        Some((head_len, head_hw, notch_d)),
+                    )
+                } else {
+                    (ex, ey, None)
+                };
+
+                let shaft_len = ((shaft_ex - sx).powi(2) + (shaft_ey - sy).powi(2)).sqrt();
+                if shaft_len > 1.0 {
+                    if dashed {
+                        let dash = (stroke * 3.2).max(9.0);
+                        let gap = (stroke * 2.2).max(6.5);
+                        let step = dash + gap;
+                        let mut dist = 0.0f32;
+                        while dist < shaft_len {
+                            let seg_end = (dist + dash).min(shaft_len);
+                            let mut seg = PathBuilder::stroke(px(stroke));
+                            seg.move_to(point(px(sx + ux * dist), px(sy + uy * dist)));
+                            seg.line_to(point(px(sx + ux * seg_end), px(sy + uy * seg_end)));
+                            if let Ok(path) = seg.build() {
+                                window.paint_path(path, rgba(hex));
+                            }
+                            dist += step;
+                        }
+                    } else {
+                        let mut shaft = PathBuilder::stroke(px(stroke));
+                        shaft.move_to(point(px(sx), px(sy)));
+                        shaft.line_to(point(px(shaft_ex), px(shaft_ey)));
+                        if let Ok(path) = shaft.build() {
+                            window.paint_path(path, rgba(hex));
+                        }
+                    }
                 }
 
-                let bx = ex - ux * head_len;
-                let by = ey - uy * head_len;
-                let pts: [Point<Pixels>; 3] = [
-                    point(px(ex), px(ey)),
-                    point(px(bx + nx * head_hw), px(by + ny * head_hw)),
-                    point(px(bx - nx * head_hw), px(by - ny * head_hw)),
-                ];
-                let mut head = PathBuilder::fill();
-                head.add_polygon(&pts, true);
-                if let Ok(path) = head.build() {
-                    window.paint_path(path, rgba(hex));
+                if let Some((head_len, head_hw, notch_d)) = head_dims {
+                    let bx = ex - ux * head_len;
+                    let by = ey - uy * head_len;
+                    let notch_x = ex - ux * (head_len - notch_d);
+                    let notch_y = ey - uy * (head_len - notch_d);
+                    let pts: [Point<Pixels>; 4] = [
+                        point(px(ex), px(ey)),
+                        point(px(bx + nx * head_hw), px(by + ny * head_hw)),
+                        point(px(notch_x), px(notch_y)),
+                        point(px(bx - nx * head_hw), px(by - ny * head_hw)),
+                    ];
+                    let mut dart = PathBuilder::fill();
+                    dart.add_polygon(&pts, true);
+                    if let Ok(path) = dart.build() {
+                        window.paint_path(path, rgba(hex));
+                    }
                 }
             }
             LogicalAnnotation::Pen {
@@ -2617,7 +3502,40 @@ fn paint_annotations_preview(
                     window.paint_path(path, rgba(rgba_array_to_hex(color)));
                 }
             }
-            LogicalAnnotation::Text { .. } => {}
+            LogicalAnnotation::Text { .. } | LogicalAnnotation::Step { .. } => {}
+            LogicalAnnotation::Blur {
+                x0,
+                y0,
+                x1,
+                y1,
+                radius,
+            } => {
+                let raw_min_x = x0.min(x1);
+                let raw_max_x = x0.max(x1);
+                let raw_min_y = y0.min(y1);
+                let raw_max_y = y0.max(y1);
+                let step = (radius * 0.45).clamp(3.0, 5.5);
+                let mut ly = raw_min_y;
+                while ly < raw_max_y {
+                    let ly2 = (ly + step).min(raw_max_y);
+                    let mut lx = raw_min_x;
+                    while lx < raw_max_x {
+                        let lx2 = (lx + step).min(raw_max_x);
+                        let shade_hex = sample_blurred_block_hex(
+                            screen, vw, vh, lx, ly, lx2, ly2, radius,
+                        );
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(ox + lx), px(oy + ly)),
+                                size(px(lx2 - lx + 0.35), px(ly2 - ly + 0.35)),
+                            ),
+                            rgba(shade_hex),
+                        ));
+                        lx = lx2;
+                    }
+                    ly = ly2;
+                }
+            }
             LogicalAnnotation::Mosaic {
                 x0,
                 y0,
