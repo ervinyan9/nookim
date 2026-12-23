@@ -17,6 +17,11 @@ use mod_clipboard::smart::{
 };
 use mod_clipboard::store::ClipboardRecord;
 use mod_launcher::{LauncherHandle, QuicklinkItem, WorkspaceItem};
+use mod_scratchpad::ScratchpadHandle;
+use mod_snippets::{SnippetItem, SnippetsHandle};
+use mod_ssh::SshHandle;
+use mod_stash::{StashHandle, StashItem, StashKind};
+use mod_window_mgr::{WindowMgrHandle, WindowSnapAction};
 use nookim_kernel::{
     ACTION_CLIPBOARD_OPEN, ACTION_LAUNCHER_TOGGLE, ACTION_SCREENSHOT_CAPTURE, ActionRegistry,
     ConfigService, HotkeyRegistry, LogicalWorkspace, ModuleSnapshot, ModuleState, ModuleSupervisor,
@@ -36,6 +41,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::assets::{NookimAssets, resolve_icon_path};
 use crate::capture_overlay::open_capture_overlay;
 use crate::motion::NookimMotion;
+use crate::snippets_view::SnippetEditorDraft;
 use crate::theme::{NookimTheme, ThemeMode};
 
 const WINDOW_WIDTH: f32 = 680.0;
@@ -47,6 +53,9 @@ const ROW_STEP_HEIGHT: f32 = 40.0;
 const STAGE_PADDING_Y: f32 = 16.0;
 const SETTINGS_HEIGHT: f32 = 440.0;
 const CLIPBOARD_HEIGHT: f32 = 420.0;
+const SCRATCHPAD_HEIGHT: f32 = 460.0;
+const SNIPPETS_HEIGHT: f32 = 420.0;
+const STASH_HEIGHT: f32 = 420.0;
 
 pub struct ShellRuntime {
     pub supervisor: Arc<Mutex<ModuleSupervisor>>,
@@ -57,6 +66,11 @@ pub struct ShellRuntime {
     pub daemon: Arc<PlatformDaemonHandle>,
     pub launcher: LauncherHandle,
     pub clipboard: ClipboardHandle,
+    pub window_mgr: WindowMgrHandle,
+    pub ssh: SshHandle,
+    pub scratchpad: ScratchpadHandle,
+    pub snippets: SnippetsHandle,
+    pub stash: StashHandle,
     pub keymap: Arc<KeymapHostHandle>,
     pub config_dir: PathBuf,
 }
@@ -65,6 +79,9 @@ pub struct ShellRuntime {
 pub(crate) enum ActiveView {
     Launcher,
     Clipboard,
+    Scratchpad,
+    Snippets,
+    Stash,
     Settings,
 }
 
@@ -177,6 +194,12 @@ pub struct NookimWindow {
     hits: Vec<QueryHit>,
     pub(crate) clipboard_records: Vec<ClipboardRecord>,
     pub(crate) clipboard_selected: usize,
+    pub(crate) scratchpad_error: Option<String>,
+    pub(crate) snippet_items: Vec<SnippetItem>,
+    pub(crate) snippet_selected: usize,
+    pub(crate) snippet_draft: Option<SnippetEditorDraft>,
+    pub(crate) stash_items: Vec<StashItem>,
+    pub(crate) stash_selected: usize,
     pub(crate) modules: Vec<ModuleSnapshot>,
     selected: usize,
     action_menu_open: bool,
@@ -198,7 +221,7 @@ pub struct NookimWindow {
     ambient_clock: String,
     ambient_temp: Arc<Mutex<Option<String>>>,
     last_clock_tick: Instant,
-    raw_window_id: Option<isize>,
+    pub(crate) raw_window_id: Option<isize>,
     previous_frontmost: Option<FrontmostWindowSnapshot>,
     pub(crate) status_hint: Option<String>,
     _activation_sub: Option<Subscription>,
@@ -283,6 +306,12 @@ impl NookimWindow {
             hits: Vec::new(),
             clipboard_records: Vec::new(),
             clipboard_selected: 0,
+            scratchpad_error: None,
+            snippet_items: Vec::new(),
+            snippet_selected: 0,
+            snippet_draft: None,
+            stash_items: Vec::new(),
+            stash_selected: 0,
             modules: Vec::new(),
             selected: 0,
             action_menu_open: false,
@@ -376,6 +405,9 @@ impl NookimWindow {
         match self.active_view {
             ActiveView::Settings => SETTINGS_HEIGHT,
             ActiveView::Clipboard => CLIPBOARD_HEIGHT,
+            ActiveView::Scratchpad => SCRATCHPAD_HEIGHT,
+            ActiveView::Snippets => SNIPPETS_HEIGHT,
+            ActiveView::Stash => STASH_HEIGHT,
             ActiveView::Launcher => {
                 let visible_rows = self.hits.len().clamp(1, 7) as f32;
                 let base = COLLAPSED_HEIGHT
@@ -530,6 +562,23 @@ impl NookimWindow {
                 self.runtime.keymap.stop();
                 self.runtime.daemon.shutdown();
                 cx.quit();
+            }
+            PlatformEvent::ActionHotkey {
+                action_id,
+                frontmost,
+            } => {
+                if let Some(snap_act) = WindowSnapAction::from_action_id(&action_id) {
+                    let gap_px = self
+                        .runtime
+                        .config
+                        .lock()
+                        .map(|c| c.shared.window_gap_px)
+                        .unwrap_or(0);
+                    let _ = self
+                        .runtime
+                        .window_mgr
+                        .execute_snap(snap_act, &frontmost, gap_px);
+                }
             }
         }
     }
@@ -1149,9 +1198,11 @@ impl NookimWindow {
             return;
         }
 
+        let is_window_action = action_id.starts_with("window.");
         if action_id == ACTION_LAUNCHER_TOGGLE
             || action_id == ACTION_SCREENSHOT_CAPTURE
             || action_id == ACTION_CLIPBOARD_OPEN
+            || is_window_action
         {
             let prev_binding = self
                 .runtime
@@ -1166,10 +1217,14 @@ impl NookimWindow {
                 self.runtime
                     .daemon
                     .rebind_screenshot_hotkey(Some(&candidate))
-            } else {
+            } else if action_id == ACTION_CLIPBOARD_OPEN {
                 self.runtime
                     .daemon
                     .rebind_clipboard_hotkey(Some(&candidate))
+            } else {
+                self.runtime
+                    .daemon
+                    .rebind_action_hotkey(action_id, Some(&candidate))
             };
             if let Some(conflict_note) = status.conflict_note {
                 if let Some(prev) = prev_binding.as_ref() {
@@ -1177,8 +1232,10 @@ impl NookimWindow {
                         let _ = self.runtime.daemon.rebind_launcher_hotkey(Some(prev));
                     } else if action_id == ACTION_SCREENSHOT_CAPTURE {
                         let _ = self.runtime.daemon.rebind_screenshot_hotkey(Some(prev));
-                    } else {
+                    } else if action_id == ACTION_CLIPBOARD_OPEN {
                         let _ = self.runtime.daemon.rebind_clipboard_hotkey(Some(prev));
+                    } else {
+                        let _ = self.runtime.daemon.rebind_action_hotkey(action_id, Some(prev));
                     }
                 }
                 self.status_hint = Some(format!("{conflict_note}（已保留原快捷键）"));
@@ -1216,6 +1273,8 @@ impl NookimWindow {
             let _ = self.runtime.daemon.rebind_screenshot_hotkey(None);
         } else if action_id == ACTION_CLIPBOARD_OPEN {
             let _ = self.runtime.daemon.rebind_clipboard_hotkey(None);
+        } else if action_id.starts_with("window.") {
+            let _ = self.runtime.daemon.rebind_action_hotkey(action_id, None);
         }
         if let Ok(mut hotkeys) = self.runtime.hotkeys.lock() {
             hotkeys.unbind(action_id);
@@ -1244,7 +1303,7 @@ impl NookimWindow {
         }
     }
 
-    fn refresh(&mut self) {
+    pub(crate) fn refresh(&mut self) {
         if let Ok(mut sup) = self.runtime.supervisor.lock() {
             let launcher_query = if self.active_view == ActiveView::Launcher {
                 self.query.as_str()
@@ -1263,6 +1322,40 @@ impl NookimWindow {
                 self.clipboard_selected = 0;
             }
         }
+        if self.active_view == ActiveView::Snippets {
+            self.snippet_items = self.runtime.snippets.search(&self.query);
+            if self.snippet_selected >= self.snippet_items.len() {
+                self.snippet_selected = 0;
+            }
+        }
+        if self.active_view == ActiveView::Stash {
+            self.stash_items = self.runtime.stash.search(&self.query);
+            if self.stash_selected >= self.stash_items.len() {
+                self.stash_selected = 0;
+            }
+        }
+    }
+
+    pub(crate) fn set_window_gap_px(&mut self, gap_px: u32, cx: &mut Context<Self>) {
+        if let Ok(mut cfg) = self.runtime.config.lock() {
+            cfg.shared.window_gap_px = gap_px;
+            let _ = cfg.save_all();
+        }
+        self.status_hint = Some(format!("已切换分屏边距为 {gap_px}px"));
+        cx.notify();
+    }
+
+    pub(crate) fn set_ssh_terminal_app(&mut self, app: Option<String>, cx: &mut Context<Self>) {
+        self.runtime.ssh.set_preferred_terminal(app.clone());
+        if let Ok(mut cfg) = self.runtime.config.lock() {
+            cfg.platform.ssh_terminal_app = app.clone();
+            let _ = cfg.save_all();
+        }
+        self.status_hint = Some(format!(
+            "已切换 SSH 首选终端：{}",
+            app.unwrap_or_else(|| "默认".into())
+        ));
+        cx.notify();
     }
 
     pub(crate) fn toggle_module(
@@ -1467,6 +1560,36 @@ impl NookimWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if module_id == "builtin.window_mgr"
+            && let Some(snap_act) = WindowSnapAction::from_action_id(action_id)
+        {
+            let target = self
+                .previous_frontmost
+                .clone()
+                .unwrap_or_default();
+            let gap_px = self
+                .runtime
+                .config
+                .lock()
+                .map(|c| c.shared.window_gap_px)
+                .unwrap_or(0);
+            match self
+                .runtime
+                .window_mgr
+                .execute_snap(snap_act, &target, gap_px)
+            {
+                Ok(msg) => {
+                    self.status_hint = Some(msg);
+                    self.hide_window(true, window, cx);
+                }
+                Err(err) => {
+                    self.status_hint = Some(err);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
         let outcome = if let Ok(mut sup) = self.runtime.supervisor.lock() {
             sup.execute(module_id, action_id, payload)
         } else {
@@ -1475,10 +1598,29 @@ impl NookimWindow {
 
         match outcome {
             Ok(ActionOutcome::OpenSurface(handle)) => {
-                if handle.surface_id == "clipboard.history" {
-                    self.switch_view(ActiveView::Clipboard, window, cx);
-                } else if handle.surface_id == "capture.overlay" {
-                    self.trigger_screenshot_capture(window, cx);
+                match handle.surface_id.as_str() {
+                    "clipboard.history" => self.switch_view(ActiveView::Clipboard, window, cx),
+                    "capture.overlay" => self.trigger_screenshot_capture(window, cx),
+                    "scratchpad.main" => self.switch_view(ActiveView::Scratchpad, window, cx),
+                    "snippets.main" => self.switch_view(ActiveView::Snippets, window, cx),
+                    "stash.main" => self.switch_view(ActiveView::Stash, window, cx),
+                    _ => {}
+                }
+            }
+            Ok(ActionOutcome::OpenExternalUrl(url)) => {
+                let _ = self.runtime.platform.open_external(&url);
+                self.hide_window(false, window, cx);
+            }
+            Ok(ActionOutcome::SpawnDetached { program, args }) => {
+                match self.runtime.platform.spawn_detached(&program, &args) {
+                    Ok(()) => {
+                        self.status_hint = None;
+                        self.hide_window(false, window, cx);
+                    }
+                    Err(err) => {
+                        self.status_hint = Some(format!("启动失败：{err}"));
+                        cx.notify();
+                    }
                 }
             }
             Ok(ActionOutcome::CopyToClipboard(text)) => {
@@ -1997,6 +2139,27 @@ impl NookimWindow {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
+                if self.active_view == ActiveView::Scratchpad {
+                    let st = self.runtime.scratchpad.state();
+                    let idx = st.active_index;
+                    let mut next = st
+                        .tabs
+                        .get(idx)
+                        .map(|t| t.content.clone())
+                        .unwrap_or_default();
+                    next.push_str(&text);
+                    self.runtime.scratchpad.update_content(idx, next);
+                    self.scratchpad_error = None;
+                    cx.notify();
+                    return;
+                }
+                if self.active_view == ActiveView::Snippets
+                    && let Some(draft) = self.snippet_draft.as_mut()
+                {
+                    draft.active_text_mut().push_str(&text);
+                    cx.notify();
+                    return;
+                }
                 let clean = text.trim();
                 self.query.push_str(clean);
                 self.empty_subview_return_presses = 0;
@@ -2006,6 +2169,85 @@ impl NookimWindow {
                 cx.notify();
             }
             return;
+        }
+
+        if self.active_view == ActiveView::Scratchpad {
+            match event.keystroke.key.as_str() {
+                "enter" => {
+                    let st = self.runtime.scratchpad.state();
+                    let idx = st.active_index;
+                    let mut next = st
+                        .tabs
+                        .get(idx)
+                        .map(|t| t.content.clone())
+                        .unwrap_or_default();
+                    next.push('\n');
+                    self.runtime.scratchpad.update_content(idx, next);
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    let st = self.runtime.scratchpad.state();
+                    let idx = st.active_index;
+                    let mut next = st
+                        .tabs
+                        .get(idx)
+                        .map(|t| t.content.clone())
+                        .unwrap_or_default();
+                    if next.pop().is_some() {
+                        self.runtime.scratchpad.update_content(idx, next);
+                        self.scratchpad_error = None;
+                        cx.notify();
+                    }
+                    return;
+                }
+                "escape" => {
+                    self.switch_view(ActiveView::Launcher, window, cx);
+                    return;
+                }
+                _ => return,
+            }
+        }
+
+        if self.active_view == ActiveView::Snippets && self.snippet_draft.is_some() {
+            match event.keystroke.key.as_str() {
+                "backspace" => {
+                    if let Some(d) = self.snippet_draft.as_mut() {
+                        d.active_text_mut().pop();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "enter" => {
+                    if cmd_mod {
+                        self.save_snippet_draft(cx);
+                    } else if let Some(d) = self.snippet_draft.as_mut() {
+                        if matches!(d.active_field, crate::snippets_view::SnippetDraftField::Body) {
+                            d.body.push('\n');
+                        } else {
+                            d.active_field = match d.active_field {
+                                crate::snippets_view::SnippetDraftField::Title => {
+                                    crate::snippets_view::SnippetDraftField::Trigger
+                                }
+                                crate::snippets_view::SnippetDraftField::Trigger => {
+                                    crate::snippets_view::SnippetDraftField::Body
+                                }
+                                crate::snippets_view::SnippetDraftField::Body => {
+                                    crate::snippets_view::SnippetDraftField::Body
+                                }
+                            };
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
+                "escape" => {
+                    self.snippet_draft = None;
+                    cx.notify();
+                    return;
+                }
+                _ => return,
+            }
         }
 
         match event.keystroke.key.as_str() {
@@ -2029,7 +2271,20 @@ impl NookimWindow {
                         cx.notify();
                     }
                 }
-                ActiveView::Settings => {}
+                ActiveView::Snippets => {
+                    if !self.snippet_items.is_empty() {
+                        self.snippet_selected =
+                            (self.snippet_selected + 1) % self.snippet_items.len();
+                        cx.notify();
+                    }
+                }
+                ActiveView::Stash => {
+                    if !self.stash_items.is_empty() {
+                        self.stash_selected = (self.stash_selected + 1) % self.stash_items.len();
+                        cx.notify();
+                    }
+                }
+                ActiveView::Scratchpad | ActiveView::Settings => {}
             },
             "up" => match self.active_view {
                 ActiveView::Launcher => {
@@ -2046,7 +2301,23 @@ impl NookimWindow {
                         cx.notify();
                     }
                 }
-                ActiveView::Settings => {}
+                ActiveView::Snippets => {
+                    if !self.snippet_items.is_empty() {
+                        self.snippet_selected =
+                            (self.snippet_selected + self.snippet_items.len() - 1)
+                                % self.snippet_items.len();
+                        cx.notify();
+                    }
+                }
+                ActiveView::Stash => {
+                    if !self.stash_items.is_empty() {
+                        self.stash_selected =
+                            (self.stash_selected + self.stash_items.len() - 1)
+                                % self.stash_items.len();
+                        cx.notify();
+                    }
+                }
+                ActiveView::Scratchpad | ActiveView::Settings => {}
             },
             "enter" => match self.active_view {
                 ActiveView::Launcher => {
@@ -2066,7 +2337,28 @@ impl NookimWindow {
                         self.handle_empty_subview_return(window, cx);
                     }
                 }
-                ActiveView::Settings => {
+                ActiveView::Snippets => {
+                    if let Some(item) = self.snippet_items.get(self.snippet_selected).cloned() {
+                        self.expand_and_paste_snippet(&item.id, cx);
+                    } else if self.query.is_empty() {
+                        self.handle_empty_subview_return(window, cx);
+                    }
+                }
+                ActiveView::Stash => {
+                    if let Some(item) = self.stash_items.get(self.stash_selected).cloned() {
+                        let text = match item.kind {
+                            StashKind::File { path } => path.to_string_lossy().to_string(),
+                            StashKind::Text { content } => content,
+                        };
+                        self.runtime.clipboard.mark_self_copied(&text);
+                        let _ = self.runtime.platform.copy_text(&text);
+                        self.status_hint = Some("已复制暂存项内容".into());
+                        cx.notify();
+                    } else if self.query.is_empty() {
+                        self.handle_empty_subview_return(window, cx);
+                    }
+                }
+                ActiveView::Scratchpad | ActiveView::Settings => {
                     if self.query.is_empty() {
                         self.handle_empty_subview_return(window, cx);
                     }
@@ -2312,6 +2604,33 @@ impl EntityInputHandler for NookimWindow {
         if self.action_menu_open || self.recording_action_id.is_some() {
             return;
         }
+        if self.active_view == ActiveView::Scratchpad {
+            if !text.is_empty() {
+                let st = self.runtime.scratchpad.state();
+                let idx = st.active_index;
+                let mut next = st
+                    .tabs
+                    .get(idx)
+                    .map(|t| t.content.clone())
+                    .unwrap_or_default();
+                next.push_str(text);
+                self.runtime.scratchpad.update_content(idx, next);
+                self.scratchpad_error = None;
+                self.marked_range = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self.active_view == ActiveView::Snippets
+            && let Some(draft) = self.snippet_draft.as_mut()
+        {
+            if !text.is_empty() {
+                draft.active_text_mut().push_str(text);
+                self.marked_range = None;
+                cx.notify();
+            }
+            return;
+        }
         // 剪贴板子视图为空态时，单按 1~9 由快捷编号选中接管，不写入筛选输入框
         if self.active_view == ActiveView::Clipboard
             && self.query.is_empty()
@@ -2358,6 +2677,31 @@ impl EntityInputHandler for NookimWindow {
         cx: &mut Context<Self>,
     ) {
         if self.action_menu_open || self.recording_action_id.is_some() {
+            return;
+        }
+        if self.active_view == ActiveView::Scratchpad {
+            if !new_text.is_empty() {
+                let st = self.runtime.scratchpad.state();
+                let idx = st.active_index;
+                let mut next = st
+                    .tabs
+                    .get(idx)
+                    .map(|t| t.content.clone())
+                    .unwrap_or_default();
+                next.push_str(new_text);
+                self.runtime.scratchpad.update_content(idx, next);
+                self.scratchpad_error = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self.active_view == ActiveView::Snippets
+            && let Some(draft) = self.snippet_draft.as_mut()
+        {
+            if !new_text.is_empty() {
+                draft.active_text_mut().push_str(new_text);
+                cx.notify();
+            }
             return;
         }
         // 剪贴板子视图为空态时，单按 1~9 由快捷编号选中接管，不写入筛选输入框
@@ -2455,6 +2799,11 @@ impl Render for NookimWindow {
                 ActiveView::Clipboard => {
                     format!("剪贴板 · {} 条记录", self.clipboard_records.len())
                 }
+                ActiveView::Scratchpad => "草稿纸 · 纯本地多页签工作台（永不同步）".into(),
+                ActiveView::Snippets => {
+                    format!("常用语 · {} 条模板", self.snippet_items.len())
+                }
+                ActiveView::Stash => format!("暂存格 · {} 项", self.stash_items.len()),
                 _ => format!("设置 · 已启用 {active_mod_count}/{} 模块", self.modules.len()),
             })
             .into();
@@ -2522,6 +2871,9 @@ impl Render for NookimWindow {
             match self.active_view {
                 ActiveView::Settings => "设置",
                 ActiveView::Clipboard => "筛选剪贴板…",
+                ActiveView::Scratchpad => "草稿纸（直接输入编辑正文）",
+                ActiveView::Snippets => "筛选常用语…",
+                ActiveView::Stash => "筛选暂存格…",
                 ActiveView::Launcher => "搜索…",
             }
         };
@@ -2714,6 +3066,9 @@ impl Render for NookimWindow {
                     .child(match self.active_view {
                         ActiveView::Settings => self.render_settings_stage(cx),
                         ActiveView::Clipboard => self.render_clipboard_stage(cx),
+                        ActiveView::Scratchpad => self.render_scratchpad_stage(cx),
+                        ActiveView::Snippets => self.render_snippets_stage(cx),
+                        ActiveView::Stash => self.render_stash_stage(cx),
                         ActiveView::Launcher => self.render_launcher_stage(cx).into_any_element(),
                     })
                     .with_animation(

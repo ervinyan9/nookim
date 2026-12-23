@@ -6,6 +6,7 @@ use thiserror::Error;
 pub mod capture;
 pub mod ipc;
 pub mod keymap_engine;
+pub mod weather;
 
 pub use ipc::{
     IpcRequest, IpcResponse, IpcServerHandle, send_ipc_request, show_system_notification,
@@ -38,6 +39,8 @@ pub const NOOKIM_INJECT_EXTRA_INFO: usize = 0x4E4F_4F4B;
 pub enum PlatformError {
     #[error("unsupported on this platform: {0}")]
     Unsupported(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
     #[error("system call failed: {0}")]
     System(String),
 }
@@ -84,10 +87,19 @@ pub enum AutoPasteOutcome {
 }
 
 /// 后台平台守护线程（系统托盘 + 全局热键）投递给 GPUI 主线程的事件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
 #[derive(Debug, Clone)]
 pub enum PlatformEvent {
     ToggleLauncher { frontmost: FrontmostWindowSnapshot },
     ToggleClipboard { frontmost: FrontmostWindowSnapshot },
+    ActionHotkey { action_id: String, frontmost: FrontmostWindowSnapshot },
     StartScreenshot,
     OpenSettings,
     ToggleTheme,
@@ -330,6 +342,26 @@ impl PlatformDaemonHandle {
         status
     }
 
+    pub fn rebind_action_hotkey(
+        &self,
+        action_id: &str,
+        spec: Option<&HotkeySpec>,
+    ) -> HotkeyStartupStatus {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            self.inner.rebind_action_hotkey(action_id, spec)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = action_id;
+            HotkeyStartupStatus {
+                active_hotkey: spec.map(|s| s.display(cfg!(target_os = "macos"))),
+                used_fallback: false,
+                conflict_note: None,
+            }
+        }
+    }
+
     pub fn set_tray_state(&self, state: TrayState, tooltip: &str) {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -475,6 +507,13 @@ pub(crate) trait PlatformParity {
     fn configure_floating_window(raw_window_id: isize);
     fn show_and_focus_native_window(raw_window_id: isize, recenter: bool);
     fn hide_native_window(raw_window_id: isize, restore_target: Option<u64>);
+    fn list_work_monitors() -> Vec<MonitorInfo>;
+    fn get_window_rect(target: &FrontmostWindowSnapshot) -> PlatformResult<WindowRect>;
+    fn set_window_rect(target: &FrontmostWindowSnapshot, rect: WindowRect) -> PlatformResult<()>;
+    fn start_native_file_drag(
+        raw_window_id: isize,
+        paths: &[std::path::PathBuf],
+    ) -> PlatformResult<()>;
 }
 
 /// 捕获鼠标当前所在显示器的完整物理画面（用于 M4 截屏冻结底图）。
@@ -644,6 +683,25 @@ pub fn resize_floating_window(raw_window_id: isize, width: f32, height: f32) {
 /// 立即隐藏原生浮窗，并尽量把系统焦点归还给唤出前的前台窗口。
 pub fn hide_native_window(raw_window_id: isize, restore_target: Option<u64>) {
     ActivePlatform::hide_native_window(raw_window_id, restore_target);
+}
+
+pub fn list_work_monitors() -> Vec<MonitorInfo> {
+    ActivePlatform::list_work_monitors()
+}
+
+pub fn get_window_rect(target: &FrontmostWindowSnapshot) -> PlatformResult<WindowRect> {
+    ActivePlatform::get_window_rect(target)
+}
+
+pub fn set_window_rect(target: &FrontmostWindowSnapshot, rect: WindowRect) -> PlatformResult<()> {
+    ActivePlatform::set_window_rect(target, rect)
+}
+
+pub fn start_native_file_drag(
+    raw_window_id: isize,
+    paths: &[std::path::PathBuf],
+) -> PlatformResult<()> {
+    ActivePlatform::start_native_file_drag(raw_window_id, paths)
 }
 
 /// 跨平台系统底层抽象（macOS / Windows 条件编译实现）。

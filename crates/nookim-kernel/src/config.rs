@@ -54,6 +54,8 @@ pub struct SharedConfig {
     pub clipboard_smart_suggest: bool,
     #[serde(default = "default_clipboard_excluded")]
     pub clipboard_excluded_apps: Vec<String>,
+    #[serde(default)]
+    pub window_gap_px: u32,
     pub workspaces: Vec<LogicalWorkspace>,
     pub quicklinks: Vec<Quicklink>,
     pub favorites: Vec<String>,
@@ -80,6 +82,7 @@ impl Default for SharedConfig {
             blur_to_hide: true,
             clipboard_smart_suggest: true,
             clipboard_excluded_apps: default_clipboard_excluded(),
+            window_gap_px: 0,
             workspaces: Vec::new(),
             quicklinks: vec![
                 Quicklink {
@@ -116,6 +119,8 @@ pub struct PlatformConfig {
     pub disabled_modules: Vec<String>,
     pub windows_mac_keymap_enabled: bool,
     pub keymap_excluded_apps: Vec<String>,
+    #[serde(default)]
+    pub ssh_terminal_app: Option<String>,
 }
 
 impl PlatformConfig {
@@ -137,6 +142,7 @@ impl PlatformConfig {
             } else {
                 Vec::new()
             },
+            ssh_terminal_app: None,
         }
     }
 }

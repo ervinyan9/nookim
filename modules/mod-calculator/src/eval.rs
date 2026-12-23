@@ -45,6 +45,8 @@ enum UnitCategory {
     Css,
     Storage,
     Length,
+    Weight,
+    Time,
     Temperature,
 }
 
@@ -62,11 +64,28 @@ enum Unit {
     // Length (SI / international)
     Millimeter,
     Centimeter,
+    Decimeter,
     Meter,
     Kilometer,
     Inch,
     Foot,
     Mile,
+    // Weight (SI / Chinese / avoirdupois)
+    Milligram,
+    Gram,
+    Kilogram,
+    Jin,
+    Liang,
+    Ton,
+    Ounce,
+    Pound,
+    // Time
+    Millisecond,
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
     // Temperature
     Celsius,
     Fahrenheit,
@@ -82,15 +101,30 @@ impl Unit {
             "mb" => Some(Self::Megabyte),
             "gb" => Some(Self::Gigabyte),
             "tb" => Some(Self::Terabyte),
-            "mm" => Some(Self::Millimeter),
-            "cm" => Some(Self::Centimeter),
-            "m" => Some(Self::Meter),
-            "km" => Some(Self::Kilometer),
-            "in" => Some(Self::Inch),
-            "ft" => Some(Self::Foot),
-            "mi" => Some(Self::Mile),
-            "c" | "°c" | "celsius" => Some(Self::Celsius),
-            "f" | "°f" | "fahrenheit" => Some(Self::Fahrenheit),
+            "mm" | "毫米" => Some(Self::Millimeter),
+            "cm" | "厘米" => Some(Self::Centimeter),
+            "dm" | "分米" => Some(Self::Decimeter),
+            "m" | "米" => Some(Self::Meter),
+            "km" | "公里" | "千米" => Some(Self::Kilometer),
+            "in" | "英寸" => Some(Self::Inch),
+            "ft" | "英尺" => Some(Self::Foot),
+            "mi" | "英里" => Some(Self::Mile),
+            "mg" | "毫克" => Some(Self::Milligram),
+            "g" | "克" => Some(Self::Gram),
+            "kg" | "公斤" | "千克" => Some(Self::Kilogram),
+            "斤" => Some(Self::Jin),
+            "两" => Some(Self::Liang),
+            "t" | "ton" | "tons" | "tonne" | "吨" => Some(Self::Ton),
+            "oz" | "ounce" | "ounces" | "盎司" => Some(Self::Ounce),
+            "lb" | "lbs" | "pound" | "pounds" | "磅" => Some(Self::Pound),
+            "ms" | "millisecond" | "milliseconds" | "毫秒" => Some(Self::Millisecond),
+            "s" | "sec" | "secs" | "second" | "seconds" | "秒" => Some(Self::Second),
+            "min" | "mins" | "minute" | "minutes" | "分钟" | "分" => Some(Self::Minute),
+            "h" | "hr" | "hrs" | "hour" | "hours" | "小时" | "时" => Some(Self::Hour),
+            "d" | "day" | "days" | "天" | "日" => Some(Self::Day),
+            "wk" | "wks" | "week" | "weeks" | "周" | "星期" => Some(Self::Week),
+            "c" | "°c" | "celsius" | "摄氏度" => Some(Self::Celsius),
+            "f" | "°f" | "fahrenheit" | "华氏度" => Some(Self::Fahrenheit),
             _ => None,
         }
     }
@@ -103,11 +137,26 @@ impl Unit {
             }
             Self::Millimeter
             | Self::Centimeter
+            | Self::Decimeter
             | Self::Meter
             | Self::Kilometer
             | Self::Inch
             | Self::Foot
             | Self::Mile => UnitCategory::Length,
+            Self::Milligram
+            | Self::Gram
+            | Self::Kilogram
+            | Self::Jin
+            | Self::Liang
+            | Self::Ton
+            | Self::Ounce
+            | Self::Pound => UnitCategory::Weight,
+            Self::Millisecond
+            | Self::Second
+            | Self::Minute
+            | Self::Hour
+            | Self::Day
+            | Self::Week => UnitCategory::Time,
             Self::Celsius | Self::Fahrenheit => UnitCategory::Temperature,
         }
     }
@@ -123,11 +172,26 @@ impl Unit {
             Self::Terabyte => "TB",
             Self::Millimeter => "mm",
             Self::Centimeter => "cm",
+            Self::Decimeter => "dm",
             Self::Meter => "m",
             Self::Kilometer => "km",
             Self::Inch => "in",
             Self::Foot => "ft",
             Self::Mile => "mi",
+            Self::Milligram => "mg",
+            Self::Gram => "g",
+            Self::Kilogram => "kg",
+            Self::Jin => "斤",
+            Self::Liang => "两",
+            Self::Ton => "t",
+            Self::Ounce => "oz",
+            Self::Pound => "lb",
+            Self::Millisecond => "ms",
+            Self::Second => "s",
+            Self::Minute => "min",
+            Self::Hour => "h",
+            Self::Day => "d",
+            Self::Week => "wk",
             Self::Celsius => "°C",
             Self::Fahrenheit => "°F",
         }
@@ -144,11 +208,26 @@ impl Unit {
             Self::Terabyte => Some(1024.0 * 1024.0 * 1024.0 * 1024.0),
             Self::Millimeter => Some(0.001),
             Self::Centimeter => Some(0.01),
+            Self::Decimeter => Some(0.1),
             Self::Meter => Some(1.0),
             Self::Kilometer => Some(1000.0),
             Self::Inch => Some(0.0254),
             Self::Foot => Some(0.3048),
             Self::Mile => Some(1609.344),
+            Self::Milligram => Some(0.001),
+            Self::Gram => Some(1.0),
+            Self::Kilogram => Some(1000.0),
+            Self::Jin => Some(500.0),
+            Self::Liang => Some(50.0),
+            Self::Ton => Some(1_000_000.0),
+            Self::Ounce => Some(28.349_523_125),
+            Self::Pound => Some(453.592_37),
+            Self::Millisecond => Some(0.001),
+            Self::Second => Some(1.0),
+            Self::Minute => Some(60.0),
+            Self::Hour => Some(3600.0),
+            Self::Day => Some(86_400.0),
+            Self::Week => Some(604_800.0),
             Self::Celsius | Self::Fahrenheit => None,
         }
     }
@@ -181,12 +260,15 @@ fn try_eval_conversion(input: &str) -> Option<EvalResult> {
         if let Some(res) = try_unit_conversion(lhs, rhs) {
             return Some(res);
         }
+        if let Some(res) = crate::fx::try_convert_pair(lhs, rhs) {
+            return Some(res);
+        }
     }
     None
 }
 
-/// Find `(lhs, rhs)` pairs split by whitespace-delimited `"to"` (checked first) or `"in"`.
-fn find_conversion_splits(input: &str) -> Vec<(&str, &str)> {
+/// Find `(lhs, rhs)` pairs split by whitespace-delimited `"to"` / `"in"` or direct connectors (`->`, `→`, `换算`, `等于`, `转`, `换`, `=`).
+pub(crate) fn find_conversion_splits(input: &str) -> Vec<(&str, &str)> {
     let mut words: Vec<(usize, usize, &str)> = Vec::new();
     let mut start: Option<usize> = None;
 
@@ -212,6 +294,16 @@ fn find_conversion_splits(input: &str) -> Vec<(&str, &str)> {
                 if !lhs.is_empty() && !rhs.is_empty() {
                     splits.push((lhs, rhs));
                 }
+            }
+        }
+    }
+
+    for connector in ["->", "→", "换算", "等于", "转", "换", "="] {
+        for (idx, _) in input.match_indices(connector) {
+            let lhs = input[..idx].trim();
+            let rhs = input[idx + connector.len()..].trim();
+            if !lhs.is_empty() && !rhs.is_empty() {
+                splits.push((lhs, rhs));
             }
         }
     }
@@ -376,7 +468,7 @@ fn parse_value_and_unit(lhs: &str) -> Option<(f64, Unit)> {
 
 /// Strictly parse a finite decimal number (`+`/`-`, digits, optional single `.`).
 /// Rejects `inf`, `nan`, scientific suffixes, and non-numeric strings.
-fn parse_strict_decimal(raw: &str) -> Option<f64> {
+pub(crate) fn parse_strict_decimal(raw: &str) -> Option<f64> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -1090,6 +1182,62 @@ mod tests {
         // Mismatched categories rejected
         assert_eq!(evaluate("24px to mb"), None);
         assert_eq!(evaluate("30c to km"), None);
+        assert_eq!(evaluate("1kg to h"), None);
+    }
+
+    #[test]
+    fn weight_conversions_and_chinese_aliases_work() {
+        assert_eq!(eval_display("1kg to 斤"), Some("2 斤".into()));
+        assert_eq!(eval_raw("1kg to 斤"), Some("2".into()));
+        assert_eq!(eval_display("1斤 to g"), Some("500 g".into()));
+        assert_eq!(eval_display("1斤转两"), Some("10 两".into()));
+        assert_eq!(eval_display("1两=克"), Some("50 g".into()));
+        assert_eq!(eval_display("1000毫克换克"), Some("1 g".into()));
+        assert_eq!(eval_display("1公斤换算千克"), Some("1 kg".into()));
+        assert_eq!(eval_display("1吨 -> kg"), Some("1000 kg".into()));
+        assert_eq!(eval_display("1t to kg"), Some("1000 kg".into()));
+        assert_eq!(eval_display("2 ton to kg"), Some("2000 kg".into()));
+        assert_eq!(eval_display("1lb to oz"), Some("16 oz".into()));
+        assert_eq!(eval_display("1 lbs to g"), Some("453.59237 g".into()));
+        assert_eq!(eval_display("1磅等于盎司"), Some("16 oz".into()));
+    }
+
+    #[test]
+    fn time_conversions_and_chinese_aliases_work() {
+        assert_eq!(eval_display("2h to min"), Some("120 min".into()));
+        assert_eq!(eval_raw("2h to min"), Some("120".into()));
+        assert_eq!(eval_display("1天转小时"), Some("24 h".into()));
+        assert_eq!(eval_display("1500ms to s"), Some("1.5 s".into()));
+        assert_eq!(eval_display("1000毫秒换秒"), Some("1 s".into()));
+        assert_eq!(eval_display("120 seconds to minute"), Some("2 min".into()));
+        assert_eq!(eval_display("2分钟=秒"), Some("120 s".into()));
+        assert_eq!(eval_display("90分转小时"), Some("1.5 h".into()));
+        assert_eq!(eval_display("1 hr to s"), Some("3600 s".into()));
+        assert_eq!(eval_display("2 hours to min"), Some("120 min".into()));
+        assert_eq!(eval_display("3时=分"), Some("180 min".into()));
+        assert_eq!(eval_display("2日换算小时"), Some("48 h".into()));
+        assert_eq!(eval_display("1wk to days"), Some("7 d".into()));
+        assert_eq!(eval_display("2星期等于天"), Some("14 d".into()));
+        assert_eq!(eval_display("1周->h"), Some("168 h".into()));
+    }
+
+    #[test]
+    fn chinese_length_temperature_aliases_and_fx_integration_work() {
+        assert_eq!(eval_display("1000毫米转米"), Some("1 m".into()));
+        assert_eq!(eval_display("100厘米=米"), Some("1 m".into()));
+        assert_eq!(eval_display("10分米换米"), Some("1 m".into()));
+        assert_eq!(eval_display("1公里换算米"), Some("1000 m".into()));
+        assert_eq!(eval_display("2千米->m"), Some("2000 m".into()));
+        assert_eq!(eval_display("1英尺等于英寸"), Some("12 in".into()));
+        assert_eq!(eval_display("1英里 to 英尺"), Some("5280 ft".into()));
+        assert_eq!(eval_display("30摄氏度转华氏度"), Some("86 °F".into()));
+        assert_eq!(eval_display("86华氏度=摄氏度"), Some("30 °C".into()));
+
+        let fx_res = evaluate("100 usd to cny").unwrap();
+        assert_eq!(fx_res.display, "720.00 CNY");
+        assert!(fx_res.summary.contains("汇率 · 离线参考"));
+        assert_eq!(eval_display("100美元换人民币"), Some("720.00 CNY".into()));
+        assert_eq!(eval_display("$50 to cny"), Some("360.00 CNY".into()));
     }
 
     #[test]

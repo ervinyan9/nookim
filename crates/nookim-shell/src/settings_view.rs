@@ -2,6 +2,8 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, svg,
 };
+use mod_ssh::available_terminal_options;
+use mod_window_mgr::WindowSnapAction;
 use nookim_kernel::{
     ACTION_CLIPBOARD_OPEN, ACTION_LAUNCHER_TOGGLE, ACTION_SCREENSHOT_CAPTURE, ModuleState,
 };
@@ -332,6 +334,121 @@ impl NookimWindow {
             cx,
         );
 
+        let gap_px = self
+            .runtime
+            .config
+            .lock()
+            .map(|c| c.shared.window_gap_px)
+            .unwrap_or(0);
+        let gap_segmented = div()
+            .p(px(2.0))
+            .rounded(px(7.0))
+            .bg(t.window_bg)
+            .border_1()
+            .border_color(t.hairline)
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .id("seg-gap-0")
+                    .px(px(9.0))
+                    .py(px(3.5))
+                    .rounded(px(5.0))
+                    .bg(if gap_px == 0 {
+                        t.keycap_bg
+                    } else {
+                        gpui::rgba(0x00000000)
+                    })
+                    .text_xs()
+                    .text_color(if gap_px == 0 {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_window_gap_px(0, cx);
+                    }))
+                    .child("0px 紧贴"),
+            )
+            .child(
+                div()
+                    .id("seg-gap-6")
+                    .px(px(9.0))
+                    .py(px(3.5))
+                    .rounded(px(5.0))
+                    .bg(if gap_px != 0 {
+                        t.keycap_bg
+                    } else {
+                        gpui::rgba(0x00000000)
+                    })
+                    .text_xs()
+                    .text_color(if gap_px != 0 {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_window_gap_px(6, cx);
+                    }))
+                    .child("6px 留缝"),
+            )
+            .into_any_element();
+
+        let is_macos = cfg!(target_os = "macos");
+        let ssh_opts = available_terminal_options(is_macos);
+        let current_ssh_term = self
+            .runtime
+            .config
+            .lock()
+            .ok()
+            .and_then(|c| c.platform.ssh_terminal_app.clone())
+            .unwrap_or_else(|| {
+                ssh_opts
+                    .first()
+                    .map(|(id, _)| (*id).to_string())
+                    .unwrap_or_default()
+            });
+        let ssh_term_row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(4.0))
+            .children(ssh_opts.iter().enumerate().map(|(i, &(opt_id, label))| {
+                let active = current_ssh_term.eq_ignore_ascii_case(opt_id);
+                let opt_owned = opt_id.to_string();
+                div()
+                    .id(("ssh-term-opt", i))
+                    .px(px(8.0))
+                    .py(px(3.5))
+                    .rounded(px(5.0))
+                    .bg(if active {
+                        t.selected_bg
+                    } else {
+                        t.keycap_bg
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        t.selected_border
+                    } else {
+                        t.keycap_border
+                    })
+                    .text_size(px(11.0))
+                    .text_color(if active {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_ssh_terminal_app(Some(opt_owned.clone()), cx);
+                    }))
+                    .child(label)
+            }))
+            .into_any_element();
+
         div()
             .flex()
             .flex_col()
@@ -348,6 +465,19 @@ impl NookimWindow {
                     "开机自动启动",
                     "以普通用户权限（asInvoker）常驻托盘",
                     auto_switch,
+                ),
+            ]))
+            .child(self.render_group_label("窗口分屏与 SSH"))
+            .child(self.render_grouped_card(vec![
+                self.render_setting_row(
+                    "分屏边距",
+                    "外沿与相邻窗口中缝的对称像素留白",
+                    gap_segmented,
+                ),
+                self.render_setting_row(
+                    "SSH 首选终端",
+                    "只读 ~/.ssh/config，从不读取私钥正文",
+                    ssh_term_row,
                 ),
             ]))
             .child(self.render_group_label("启动器索引"))
@@ -620,6 +750,96 @@ impl NookimWindow {
                         .into_any_element(),
                 ),
             ]))
+            .child(self.render_group_label("窗口分屏（Rectangle 默认，点击可修改或解绑）"))
+            .child(self.render_grouped_card(
+                WindowSnapAction::ALL
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(idx, act)| {
+                        let aid = act.action_id();
+                        let recording = self.recording_action_id.as_deref() == Some(aid);
+                        let (configured, conflict) = self
+                            .runtime
+                            .hotkeys
+                            .lock()
+                            .ok()
+                            .and_then(|r| {
+                                r.get(aid).map(|e| {
+                                    let label = e
+                                        .binding
+                                        .as_ref()
+                                        .map(|b| b.display(is_macos))
+                                        .unwrap_or_else(|| "未绑定".into());
+                                    let note = match &e.state {
+                                        nookim_sdk::HotkeyRegistrationState::Conflict(c) => {
+                                            Some(c.summary())
+                                        }
+                                        _ => None,
+                                    };
+                                    (label, note)
+                                })
+                            })
+                            .unwrap_or_else(|| ("未绑定".into(), None));
+                        let aid_rec = aid;
+                        let aid_reset = aid;
+                        let aid_clear = aid;
+                        let ctrl = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id(("btn-rec-win", idx))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(if recording {
+                                        t.selected_bg
+                                    } else {
+                                        t.keycap_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if recording {
+                                        t.accent_metallic
+                                    } else {
+                                        t.keycap_border
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_hotkey_recording(aid_rec, cx);
+                                    }))
+                                    .child(if recording {
+                                        "按下组合键…".to_string()
+                                    } else {
+                                        configured
+                                    }),
+                            )
+                            .child(self.render_pill_button(
+                                ("btn-win-reset", idx),
+                                "默认",
+                                false,
+                                move |this, _, _, cx| this.reset_hotkey_default(aid_reset, cx),
+                                cx,
+                            ))
+                            .child(self.render_pill_button(
+                                ("btn-win-clear", idx),
+                                "清除",
+                                false,
+                                move |this, _, _, cx| this.clear_hotkey(aid_clear, cx),
+                                cx,
+                            ))
+                            .into_any_element();
+                        self.render_setting_row(
+                            act.title(),
+                            conflict.unwrap_or_else(|| "全局静默分屏，不弹出主窗口".into()),
+                            ctrl,
+                        )
+                    })
+                    .collect(),
+            ))
             .into_any_element()
     }
 

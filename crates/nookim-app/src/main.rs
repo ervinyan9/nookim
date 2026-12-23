@@ -8,8 +8,13 @@ use mod_clipboard::ClipboardModule;
 use mod_launcher::{LauncherModule, QuicklinkItem, WorkspaceItem};
 use mod_proc::ProcModule;
 use mod_quick_run::QuickRunModule;
+use mod_scratchpad::{ScratchpadHandle, ScratchpadModule};
 use mod_screenshot::ScreenshotModule;
+use mod_snippets::{SnippetsHandle, SnippetsModule};
+use mod_ssh::SshModule;
+use mod_stash::StashModule;
 use mod_system_doctor::SystemDoctorModule;
+use mod_window_mgr::{WindowMgrHandle, WindowMgrModule};
 use nookim_kernel::{
     ACTION_CLIPBOARD_OPEN, ACTION_LAUNCHER_TOGGLE, ACTION_SCREENSHOT_CAPTURE, ActionRegistry,
     ConfigService, HotkeyRegistry, LogicalWorkspace, ModuleSupervisor, ScopedStorage,
@@ -150,6 +155,23 @@ fn main() {
     {
         hotkeys.mark_external_conflict(ACTION_CLIPBOARD_OPEN, conflict.clone());
     }
+    let window_action_bindings: Vec<(String, Option<HotkeySpec>)> = actions
+        .list()
+        .into_iter()
+        .filter(|spec| spec.id.starts_with("window.") && spec.allow_global_hotkey)
+        .map(|spec| {
+            let binding = hotkeys.get(&spec.id).and_then(|e| e.binding.clone());
+            (spec.id.clone(), binding)
+        })
+        .collect();
+    for (action_id, binding) in window_action_bindings {
+        if let Some(spec) = binding.as_ref() {
+            let status = daemon.rebind_action_hotkey(&action_id, Some(spec));
+            if let Some(conflict) = status.conflict_note {
+                hotkeys.mark_external_conflict(&action_id, conflict);
+            }
+        }
+    }
 
     let _ipc_server = match start_ipc_server() {
         Ok(handle) => Some(handle),
@@ -180,9 +202,24 @@ fn main() {
         config.shared.clipboard_excluded_apps.clone(),
     );
 
+    let window_mgr_handle = WindowMgrHandle::new();
+    let window_mgr_module = WindowMgrModule::new(window_mgr_handle.clone());
+    let (ssh_module, ssh_handle) = SshModule::new();
+    ssh_handle.set_preferred_terminal(config.platform.ssh_terminal_app.clone());
+    let scratchpad_handle = ScratchpadHandle::new(storage.clone());
+    let scratchpad_module = ScratchpadModule::new();
+    let snippets_handle = SnippetsHandle::new(storage.clone());
+    let snippets_module = SnippetsModule::new(snippets_handle.clone());
+    let (stash_module, stash_handle) = StashModule::new(storage.clone());
+
     let mut supervisor =
         ModuleSupervisor::new(storage, platform.clone(), data_dir.join("modules"));
     supervisor.register(Box::new(launcher_module));
+    supervisor.register(Box::new(window_mgr_module));
+    supervisor.register(Box::new(ssh_module));
+    supervisor.register(Box::new(scratchpad_module));
+    supervisor.register(Box::new(snippets_module));
+    supervisor.register(Box::new(stash_module));
     supervisor.register(Box::new(ProcModule::new()));
     supervisor.register(Box::new(CalculatorModule::default()));
     supervisor.register(Box::new(clipboard_module));
@@ -199,6 +236,11 @@ fn main() {
         daemon,
         launcher: launcher_handle,
         clipboard: clipboard_handle,
+        window_mgr: window_mgr_handle,
+        ssh: ssh_handle,
+        scratchpad: scratchpad_handle,
+        snippets: snippets_handle,
+        stash: stash_handle,
         keymap,
         config_dir,
     });

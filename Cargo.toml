@@ -13,6 +13,11 @@ members = [
     "modules/mod-screenshot",
     "modules/mod-system-doctor",
     "modules/mod-quick-run",
+    "modules/mod-window-mgr",
+    "modules/mod-ssh",
+    "modules/mod-scratchpad",
+    "modules/mod-snippets",
+    "modules/mod-stash",
 ]
 
 [workspace.package]
@@ -32,6 +37,11 @@ mod-proc = { path = "modules/mod-proc" }
 mod-screenshot = { path = "modules/mod-screenshot" }
 mod-system-doctor = { path = "modules/mod-system-doctor" }
 mod-quick-run = { path = "modules/mod-quick-run" }
+mod-window-mgr = { path = "modules/mod-window-mgr" }
+mod-ssh = { path = "modules/mod-ssh" }
+mod-scratchpad = { path = "modules/mod-scratchpad" }
+mod-snippets = { path = "modules/mod-snippets" }
+mod-stash = { path = "modules/mod-stash" }
 
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit"] }
@@ -41,6 +51,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["native-tls", "json"] }
 
 # 开发构建也对依赖与像素处理热路径开启优化：截屏解码、PNG 编码、钉图与剪贴板图片在 debug 下可快 10~100 倍
 [profile.dev]

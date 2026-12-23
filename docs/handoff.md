@@ -1,5 +1,7 @@
 # 桌角（Nookim）开发交接文档
 
+> **归档提示**：本文为早期架构交接记录，最新下一阶段发车基线与范围已收口至 [docs/roadmap-next-phase.md](roadmap-next-phase.md)（已移除 Quick AI / `rmcp` MCP 网关计划项）。
+>
 > 更新时间：2026-12-19
 > 用途：跨设备 / 跨会话无缝接手开发。接手前建议按顺序快速浏览本文件 → [design/prototype.html](../design/prototype.html) → [docs/architecture.md](architecture.md) → [docs/design-system.md](design-system.md)。
 
@@ -54,8 +56,8 @@
 - **系统与开发效率**：窗口分屏管理（对标 Rectangle，含二分/三分/四角/多屏/恢复）、`localhost:<端口>` 快捷别名直达、`nookim notify` Agent 通知 CLI/IPC、**SSH Config 管理**（只读 `~/.ssh/config` 主机元数据，绝不读私钥正文）、开发端口/进程速查（独立 `mod-proc`，已落地）。
 - **信息流与跨设备**：剪贴板历史（含自动回贴与上下文秒荐）、常用语 Snippets（仅桌角输入框内展开，不挂全局键盘钩子）、多页签草稿纸、暂存格 Stash（需补 `NSDraggingSession` / `DoDragDrop` 原生拖出）、隔空传送 Drop（`iroh` P2P）。
 - **计算与文本**：实时计算 / 单位 / 离线汇率（`fend-core`）、智能识别微工具（时间戳/编码/JWT/色值/UUID）、JSON 格式化、文字统计、Mock 假数据（`fake`）。
-- **视觉与语言**：截屏 / 桌面钉图 / **点字 OCR 提取与原地翻译**（`uni-ocr` 默认 / `ocr-rs` 可选）、冻结帧像素放大镜取色、多引擎翻译。
-- **AI & Agent 层**：Quick AI 流式控制台（`StreamConsole`）、`rmcp` 双向 MCP 网关。
+- **视觉与语言**：截屏 / 桌面钉图 / 本地 OCR 与翻译（外置按需下载 `PP-OCRv5 mobile` + `Hy-MT3-1.8B`）。
+- **明确不做**：Quick AI 流式控制台与外部 `rmcp` MCP 网关（已从后续路线移除）。
 
 ---
 
@@ -99,7 +101,7 @@ nookim/
 
 1. **`gpui 0.3` 打开窗口返回异步 `Task`**：必须 `.detach()` 或持有该 Task，否则窗口会立刻被取消导致“进程在 Dock 里跑着但没窗口”。
 2. **`gpui_platform 0.3` 默认未开启 `font-kit`**：不加 `features = ["font-kit"]` 时 macOS 上所有文字会渲染为空白占位框。
-3. **本机 Python 3.10 SSL 根证书问题**：调用 HTTPS OpenAPI 时优先使用系统 `curl`（通过 `--config -` 经 stdin 传 Header，避免令牌进进程参数或日志）。
+3. **内置 0-Key HTTP 客户端**：不再依赖外部 `curl` / `curl.exe` 子进程；天气（`ipwho.is` + `Open-Meteo`）与汇率缓存统一走内置纯 Rust `ureq`。
 4. **每次交付 UI 改动时用户偏好**：用户希望**先确认网页原型、再落地原生 UI**，且原生端每次完成改动后要**确保程序处于可运行状态**便于直接查看实物。
 
 ---

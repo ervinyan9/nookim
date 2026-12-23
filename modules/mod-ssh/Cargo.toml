@@ -1,0 +1,14 @@
+[package]
+name = "mod-ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nookim-sdk.workspace = true
+nookim-platform.workspace = true
+nucleo-matcher.workspace = true
+pinyin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

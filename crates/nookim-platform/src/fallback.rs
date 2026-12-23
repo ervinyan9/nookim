@@ -142,4 +142,26 @@ impl crate::PlatformParity for FallbackPlatformHal {
     fn show_and_focus_native_window(_raw_window_id: isize, _recenter: bool) {}
 
     fn hide_native_window(_raw_window_id: isize, _restore_target: Option<u64>) {}
+
+    fn list_work_monitors() -> Vec<MonitorInfo> {
+        Vec::new()
+    }
+
+    fn get_window_rect(_target: &FrontmostWindowSnapshot) -> PlatformResult<crate::WindowRect> {
+        Err(PlatformError::Unsupported("unsupported platform".into()))
+    }
+
+    fn set_window_rect(
+        _target: &FrontmostWindowSnapshot,
+        _rect: crate::WindowRect,
+    ) -> PlatformResult<()> {
+        Err(PlatformError::Unsupported("unsupported platform".into()))
+    }
+
+    fn start_native_file_drag(
+        _raw_window_id: isize,
+        _paths: &[std::path::PathBuf],
+    ) -> PlatformResult<()> {
+        Err(PlatformError::Unsupported("unsupported platform".into()))
+    }
 }

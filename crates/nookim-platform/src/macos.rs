@@ -13,7 +13,7 @@ use nookim_sdk::{
 use crate::capture::{CapturedScreen, DetectedRect, DetectedWindow, encode_rgba_to_png};
 use crate::{
     AutoPasteOutcome, FrontmostWindowSnapshot, MonitorInfo, PlatformError, PlatformHal,
-    PlatformResult,
+    PlatformResult, WindowRect,
 };
 
 type CGDirectDisplayID = u32;
@@ -44,6 +44,20 @@ struct CGRect {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
+    fn AXUIElementSetMessagingTimeout(element: *mut c_void, timeout_in_seconds: f32) -> i32;
+    fn AXUIElementCopyAttributeValue(
+        element: *mut c_void,
+        attribute: *const c_void,
+        value: *mut *const c_void,
+    ) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: *mut c_void,
+        attribute: *const c_void,
+        value: *const c_void,
+    ) -> i32;
+    fn AXValueCreate(the_type: i32, value_ptr: *const c_void) -> *mut c_void;
+    fn AXValueGetValue(value: *const c_void, the_type: i32, value_ptr: *mut c_void) -> bool;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -84,6 +98,11 @@ unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
     fn CFDataGetLength(data: *const c_void) -> isize;
     fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> *const c_void;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -246,6 +265,22 @@ impl crate::PlatformParity for MacPlatformHal {
 
     fn hide_native_window(raw_window_id: isize, restore_target: Option<u64>) {
         hide_native_window(raw_window_id, restore_target);
+    }
+
+    fn list_work_monitors() -> Vec<MonitorInfo> {
+        list_work_monitors_macos()
+    }
+
+    fn get_window_rect(target: &FrontmostWindowSnapshot) -> PlatformResult<WindowRect> {
+        get_window_rect_macos(target)
+    }
+
+    fn set_window_rect(target: &FrontmostWindowSnapshot, rect: WindowRect) -> PlatformResult<()> {
+        set_window_rect_macos(target, rect)
+    }
+
+    fn start_native_file_drag(raw_window_id: isize, paths: &[PathBuf]) -> PlatformResult<()> {
+        start_native_file_drag_macos(raw_window_id, paths)
     }
 }
 
@@ -506,21 +541,348 @@ pub fn local_clock_label() -> String {
     format!("{weekday} {hm}")
 }
 
-/// 静默拉取本地简短气温（如 `10°C`；离线或超时直接返回 None，绝不报错打扰）。
 pub fn fetch_local_temp_short() -> Option<String> {
-    let out = Command::new("curl")
-        .args(["-s", "--max-time", "4", "https://wttr.in/?format=%t"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    crate::weather::fetch_local_temp_short_http()
+}
+
+fn list_work_monitors_macos() -> Vec<MonitorInfo> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSRect;
+
+    let _pool = AutoreleasePool::new();
+    // SAFETY: NSScreen.screens 只读查询；若为空或异常则返回 CoreGraphics 回退列表。
+    let monitors: Vec<MonitorInfo> = unsafe {
+        let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
+        if screens.is_null() {
+            return list_monitors_cg();
+        }
+        let count: usize = msg_send![screens, count];
+        if count == 0 {
+            return list_monitors_cg();
+        }
+        let primary: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
+        let primary_frame: NSRect = msg_send![primary, frame];
+        let primary_h = primary_frame.size.height;
+
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let scr: *mut AnyObject = msg_send![screens, objectAtIndex: i];
+            if scr.is_null() {
+                continue;
+            }
+            let vis: NSRect = msg_send![scr, visibleFrame];
+            let scale: f64 = msg_send![scr, backingScaleFactor];
+            let top_y = primary_h - (vis.origin.y + vis.size.height);
+            let is_primary = i == 0;
+            out.push(MonitorInfo {
+                name: if is_primary {
+                    format!("Display {} (Main)", i + 1)
+                } else {
+                    format!("Display {}", i + 1)
+                },
+                is_primary,
+                work_x: vis.origin.x.round() as i32,
+                work_y: top_y.round() as i32,
+                work_width: vis.size.width.round() as i32,
+                work_height: vis.size.height.round() as i32,
+                scale_factor: if scale.is_finite() && scale > 0.0 {
+                    scale as f32
+                } else {
+                    1.0
+                },
+            });
+        }
+        out
+    };
+    if monitors.is_empty() {
+        list_monitors_cg()
+    } else {
+        monitors
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let cleaned = raw.trim().trim_start_matches('+').trim();
-    if cleaned.is_empty() || cleaned.len() > 12 || !cleaned.contains('°') {
-        return None;
+}
+
+const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const AX_VALUE_CGPOINT_TYPE: i32 = 1;
+const AX_VALUE_CGSIZE_TYPE: i32 = 2;
+const AX_ERROR_API_DISABLED: i32 = -25211;
+const AX_TIMEOUT_SECS: f32 = 0.25;
+
+struct CfGuard(*const c_void);
+
+impl Drop for CfGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: 配对释放由 CoreFoundation / AX Create/Copy API 返回的对象。
+            unsafe { CFRelease(self.0) };
+        }
     }
-    Some(cleaned.to_string())
+}
+
+fn resolve_target_pid_macos(target: &FrontmostWindowSnapshot) -> Option<i32> {
+    if let Some(pid) = target.pid
+        && pid > 0
+        && pid != std::process::id()
+    {
+        return Some(pid as i32);
+    }
+    let snap = snapshot_frontmost_macos();
+    snap.pid
+        .filter(|&p| p > 0 && p != std::process::id())
+        .map(|p| p as i32)
+}
+
+fn open_focused_ax_window(target: &FrontmostWindowSnapshot) -> PlatformResult<CfGuard> {
+    // SAFETY: AXIsProcessTrusted 为只读权限查询，不弹出系统授权框。
+    if !unsafe { AXIsProcessTrusted() } {
+        return Err(PlatformError::PermissionDenied(
+            "需要辅助功能权限以移动窗口".into(),
+        ));
+    }
+    let pid = resolve_target_pid_macos(target)
+        .ok_or_else(|| PlatformError::System("未找到可操作的前台窗口".into()))?;
+    // SAFETY: AXUIElementCreateApplication / SetMessagingTimeout / CopyAttributeValue 配对 CfGuard 释放。
+    unsafe {
+        let app = CfGuard(AXUIElementCreateApplication(pid) as *const c_void);
+        if app.0.is_null() {
+            return Err(PlatformError::System("创建 AX 应用句柄失败".into()));
+        }
+        let _ = AXUIElementSetMessagingTimeout(app.0 as *mut c_void, AX_TIMEOUT_SECS);
+        let attr = CfGuard(CFStringCreateWithCString(
+            std::ptr::null(),
+            c"AXFocusedWindow".as_ptr(),
+            CF_STRING_ENCODING_UTF8,
+        ));
+        let mut win_val: *const c_void = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(app.0 as *mut c_void, attr.0, &mut win_val);
+        if err == AX_ERROR_API_DISABLED {
+            return Err(PlatformError::PermissionDenied(
+                "需要辅助功能权限以移动窗口".into(),
+            ));
+        }
+        if err != 0 || win_val.is_null() {
+            return Err(PlatformError::System(format!(
+                "读取焦点窗口失败 (AXError={err})"
+            )));
+        }
+        let _ = AXUIElementSetMessagingTimeout(win_val as *mut c_void, AX_TIMEOUT_SECS);
+        Ok(CfGuard(win_val))
+    }
+}
+
+fn get_window_rect_macos(target: &FrontmostWindowSnapshot) -> PlatformResult<WindowRect> {
+    let win = open_focused_ax_window(target)?;
+    // SAFETY: win 为有效 AXUIElementRef，已设置 250ms 超时；返回 CF 对象均通过 CfGuard 释放。
+    unsafe {
+        let pos_attr = CfGuard(CFStringCreateWithCString(
+            std::ptr::null(),
+            c"AXPosition".as_ptr(),
+            CF_STRING_ENCODING_UTF8,
+        ));
+        let size_attr = CfGuard(CFStringCreateWithCString(
+            std::ptr::null(),
+            c"AXSize".as_ptr(),
+            CF_STRING_ENCODING_UTF8,
+        ));
+
+        let mut pos_val: *const c_void = std::ptr::null();
+        let pos_err = AXUIElementCopyAttributeValue(win.0 as *mut c_void, pos_attr.0, &mut pos_val);
+        if pos_err != 0 || pos_val.is_null() {
+            return Err(PlatformError::System(format!(
+                "读取窗口位置失败 (AXError={pos_err})"
+            )));
+        }
+        let pos_guard = CfGuard(pos_val);
+        let mut pt = CGPoint::default();
+        if !AXValueGetValue(
+            pos_guard.0,
+            AX_VALUE_CGPOINT_TYPE,
+            (&mut pt as *mut CGPoint).cast::<c_void>(),
+        ) {
+            return Err(PlatformError::System("解析窗口位置失败".into()));
+        }
+
+        let mut size_val: *const c_void = std::ptr::null();
+        let size_err =
+            AXUIElementCopyAttributeValue(win.0 as *mut c_void, size_attr.0, &mut size_val);
+        if size_err != 0 || size_val.is_null() {
+            return Err(PlatformError::System(format!(
+                "读取窗口尺寸失败 (AXError={size_err})"
+            )));
+        }
+        let size_guard = CfGuard(size_val);
+        let mut sz = CGSize::default();
+        if !AXValueGetValue(
+            size_guard.0,
+            AX_VALUE_CGSIZE_TYPE,
+            (&mut sz as *mut CGSize).cast::<c_void>(),
+        ) {
+            return Err(PlatformError::System("解析窗口尺寸失败".into()));
+        }
+
+        Ok(WindowRect {
+            x: pt.x.round() as i32,
+            y: pt.y.round() as i32,
+            width: sz.width.round() as i32,
+            height: sz.height.round() as i32,
+        })
+    }
+}
+
+fn set_window_rect_macos(target: &FrontmostWindowSnapshot, rect: WindowRect) -> PlatformResult<()> {
+    let win = open_focused_ax_window(target)?;
+    // SAFETY: win 为有效 AXUIElementRef，已设置 250ms 超时；先设位置再设尺寸，必要时二次校准位置防跨屏钳制。
+    unsafe {
+        let pos_attr = CfGuard(CFStringCreateWithCString(
+            std::ptr::null(),
+            c"AXPosition".as_ptr(),
+            CF_STRING_ENCODING_UTF8,
+        ));
+        let size_attr = CfGuard(CFStringCreateWithCString(
+            std::ptr::null(),
+            c"AXSize".as_ptr(),
+            CF_STRING_ENCODING_UTF8,
+        ));
+
+        let pt = CGPoint {
+            x: rect.x as f64,
+            y: rect.y as f64,
+        };
+        let sz = CGSize {
+            width: rect.width.max(100) as f64,
+            height: rect.height.max(80) as f64,
+        };
+
+        let pos_val = CfGuard(AXValueCreate(
+            AX_VALUE_CGPOINT_TYPE,
+            (&pt as *const CGPoint).cast::<c_void>(),
+        ) as *const c_void);
+        let size_val = CfGuard(AXValueCreate(
+            AX_VALUE_CGSIZE_TYPE,
+            (&sz as *const CGSize).cast::<c_void>(),
+        ) as *const c_void);
+        if pos_val.0.is_null() || size_val.0.is_null() {
+            return Err(PlatformError::System("构造 AX 几何值失败".into()));
+        }
+
+        let err_pos = AXUIElementSetAttributeValue(win.0 as *mut c_void, pos_attr.0, pos_val.0);
+        if err_pos == AX_ERROR_API_DISABLED {
+            return Err(PlatformError::PermissionDenied(
+                "需要辅助功能权限以移动窗口".into(),
+            ));
+        }
+        let err_size = AXUIElementSetAttributeValue(win.0 as *mut c_void, size_attr.0, size_val.0);
+        let _ = AXUIElementSetAttributeValue(win.0 as *mut c_void, pos_attr.0, pos_val.0);
+
+        if err_pos != 0 && err_size != 0 {
+            return Err(PlatformError::System(format!(
+                "设置窗口位置/尺寸失败 (pos={err_pos}, size={err_size})"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn ensure_drag_source_class() -> &'static objc2::runtime::AnyClass {
+    use objc2::declare::ClassBuilder;
+    use objc2::runtime::{AnyClass, AnyObject, Sel};
+    use std::sync::OnceLock;
+
+    static CLS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLS.get_or_init(|| {
+        if let Some(existing) = AnyClass::get(c"NookimDragSource") {
+            return existing;
+        }
+        let mut builder = ClassBuilder::new(c"NookimDragSource", AnyClass::get(c"NSObject").unwrap())
+            .expect("create NookimDragSource class");
+        extern "C" fn drag_ops(
+            _this: *mut AnyObject,
+            _cmd: Sel,
+            _session: *mut AnyObject,
+            _context: isize,
+        ) -> usize {
+            1 // NSDragOperationCopy
+        }
+        // SAFETY: 签名符合 -[NSDraggingSource draggingSession:sourceOperationMaskForDraggingContext:]。
+        unsafe {
+            builder.add_method(
+                objc2::sel!(draggingSession:sourceOperationMaskForDraggingContext:),
+                drag_ops as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, isize) -> usize,
+            );
+        }
+        builder.register()
+    })
+}
+
+fn start_native_file_drag_macos(raw_window_id: isize, paths: &[PathBuf]) -> PlatformResult<()> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+    if paths.is_empty() {
+        return Err(PlatformError::System("没有可拖出的文件".into()));
+    }
+    if raw_window_id == 0 {
+        return Err(PlatformError::System("缺少原生窗口句柄".into()));
+    }
+    let valid: Vec<&PathBuf> = paths.iter().filter(|p| p.exists()).collect();
+    if valid.is_empty() {
+        return Err(PlatformError::System("文件不存在，无法拖出".into()));
+    }
+
+    let _pool = AutoreleasePool::new();
+    // SAFETY: 仅在 AppKit 主线程拖拽事件回调期内调用 beginDraggingSessionWithItems。
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return Err(PlatformError::System("无法获取 NSApplication".into()));
+        }
+        let event: *mut AnyObject = msg_send![app, currentEvent];
+        if event.is_null() {
+            return Err(PlatformError::System("当前无有效拖拽鼠标事件".into()));
+        }
+        let ns_window = raw_window_id as *mut AnyObject;
+        let view: *mut AnyObject = msg_send![ns_window, contentView];
+        if view.is_null() {
+            return Err(PlatformError::System("无法获取窗口 contentView".into()));
+        }
+        let loc_in_win: NSPoint = msg_send![event, locationInWindow];
+        let items: *mut AnyObject = msg_send![class!(NSMutableArray), array];
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+
+        for path in valid {
+            let ns_path = NSString::from_str(&path.to_string_lossy());
+            let url: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: &*ns_path];
+            if url.is_null() {
+                continue;
+            }
+            let item: *mut AnyObject = msg_send![class!(NSDraggingItem), alloc];
+            let item: *mut AnyObject = msg_send![item, initWithPasteboardWriter: url];
+            if item.is_null() {
+                continue;
+            }
+            let icon: *mut AnyObject = msg_send![workspace, iconForFile: &*ns_path];
+            let frame = NSRect::new(
+                NSPoint::new(loc_in_win.x - 16.0, loc_in_win.y - 16.0),
+                NSSize::new(32.0, 32.0),
+            );
+            let _: () = msg_send![item, setDraggingFrame: frame, contents: icon];
+            let _: () = msg_send![items, addObject: item];
+            let _: () = msg_send![item, release];
+        }
+
+        let count: usize = msg_send![items, count];
+        if count == 0 {
+            return Err(PlatformError::System("构建拖拽项失败".into()));
+        }
+
+        let source_cls = ensure_drag_source_class();
+        let source: *mut AnyObject = msg_send![source_cls, new];
+        let _session: *mut AnyObject =
+            msg_send![view, beginDraggingSessionWithItems: items, event: event, source: source];
+        let _: () = msg_send![source, release];
+        Ok(())
+    }
 }
 
 /// 无锁只读查询系统剪贴板变更计数（`[[NSPasteboard generalPasteboard] changeCount]`，微秒级零争用）。

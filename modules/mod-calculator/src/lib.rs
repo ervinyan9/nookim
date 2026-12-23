@@ -1,4 +1,5 @@
 pub mod eval;
+pub mod fx;
 
 use std::sync::Mutex;
 
@@ -8,6 +9,7 @@ use nookim_sdk::{
 };
 
 pub use crate::eval::{EvalResult, evaluate, format_number};
+pub use crate::fx::{Currency, FxRates, evaluate_fx, evaluate_fx_with_rates};
 
 pub const CALCULATOR_MODULE_ID: &str = "builtin.calculator";
 
@@ -233,6 +235,42 @@ mod tests {
         assert!(matches!(
             outcome,
             ActionOutcome::CopyToClipboard(ref s) if s == "0xFF"
+        ));
+    }
+
+    #[test]
+    fn query_handles_weight_time_and_fx_conversions() {
+        let module = CalculatorModule::default();
+        let ctx = test_ctx();
+
+        let weight = module.query(&QueryContext {
+            raw_input: "1kg to 斤".into(),
+            clipboard: None,
+        });
+        assert_eq!(weight.len(), 1);
+        assert_eq!(weight[0].title, "2 斤");
+
+        let time = module.query(&QueryContext {
+            raw_input: "1天转小时".into(),
+            clipboard: None,
+        });
+        assert_eq!(time.len(), 1);
+        assert_eq!(time[0].title, "24 h");
+
+        let fx = module.query(&QueryContext {
+            raw_input: "100 usd to cny".into(),
+            clipboard: None,
+        });
+        assert_eq!(fx.len(), 1);
+        assert_eq!(fx[0].title, "720.00 CNY");
+        assert!(fx[0].meta.as_deref().unwrap().contains("汇率 · 离线参考"));
+
+        let outcome = module
+            .execute("copy", Payload::Text(fx[0].title.clone()), &ctx)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ActionOutcome::CopyToClipboard(ref s) if s == "720.00"
         ));
     }
 }

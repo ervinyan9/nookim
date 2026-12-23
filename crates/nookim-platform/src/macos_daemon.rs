@@ -99,6 +99,8 @@ struct MacDaemonGlobal {
     launcher_ref: Mutex<SendPtr>,
     screenshot_ref: Mutex<SendPtr>,
     clipboard_ref: Mutex<SendPtr>,
+    action_hotkeys: Mutex<std::collections::HashMap<String, (u32, SendPtr)>>,
+    next_action_slot: std::sync::atomic::AtomicU32,
     status_item: Mutex<SendPtr>,
     menu_target: Mutex<SendPtr>,
     menu_item_launcher: Mutex<SendPtr>,
@@ -122,6 +124,31 @@ impl MacDaemonController {
 
     pub fn rebind_clipboard_hotkey(&self, spec: Option<&HotkeySpec>) -> HotkeyStartupStatus {
         rebind_slot_on_main(HOTKEY_ID_CLIPBOARD, spec.cloned())
+    }
+
+    pub fn rebind_action_hotkey(
+        &self,
+        action_id: &str,
+        spec: Option<&HotkeySpec>,
+    ) -> HotkeyStartupStatus {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let job = Box::new(ActionRebindJob {
+            action_id: action_id.to_string(),
+            spec: spec.cloned(),
+            reply: reply_tx,
+        });
+        // SAFETY: Box::into_raw 在 run_action_rebind_on_main 中唯一消费并释放。
+        unsafe {
+            DispatchQueue::main()
+                .exec_async_f(Box::into_raw(job).cast::<c_void>(), run_action_rebind_on_main);
+        }
+        reply_rx
+            .recv_timeout(std::time::Duration::from_millis(400))
+            .unwrap_or(HotkeyStartupStatus {
+                active_hotkey: None,
+                used_fallback: false,
+                conflict_note: Some("macOS 主线程动态热键重绑超时".into()),
+            })
     }
 
     pub fn set_tray_state(&self, state: TrayState, tooltip: &str) {
@@ -163,6 +190,8 @@ pub fn start_macos_daemon(
                 launcher_ref: Mutex::new(SendPtr(null_mut())),
                 screenshot_ref: Mutex::new(SendPtr(null_mut())),
                 clipboard_ref: Mutex::new(SendPtr(null_mut())),
+                action_hotkeys: Mutex::new(std::collections::HashMap::new()),
+                next_action_slot: std::sync::atomic::AtomicU32::new(100),
                 status_item: Mutex::new(SendPtr(null_mut())),
                 menu_target: Mutex::new(SendPtr(null_mut())),
                 menu_item_launcher: Mutex::new(SendPtr(null_mut())),
@@ -294,6 +323,18 @@ unsafe extern "C" fn carbon_hotkey_callback(
             HOTKEY_ID_CLIPBOARD => {
                 let frontmost = snapshot_frontmost_macos();
                 let _ = daemon.tx.send(PlatformEvent::ToggleClipboard { frontmost });
+            }
+            slot_id if slot_id >= 100 => {
+                let matched_action = daemon.action_hotkeys.lock().ok().and_then(|map| {
+                    map.iter()
+                        .find_map(|(id, (s, _))| if *s == slot_id { Some(id.clone()) } else { None })
+                });
+                if let Some(action_id) = matched_action {
+                    let frontmost = snapshot_frontmost_macos();
+                    let _ = daemon
+                        .tx
+                        .send(PlatformEvent::ActionHotkey { action_id, frontmost });
+                }
             }
             _ => {}
         }
@@ -495,6 +536,81 @@ extern "C" fn run_rebind_on_main(ctx: *mut c_void) {
         }
     }
 
+    let _ = job.reply.send(status);
+}
+
+struct ActionRebindJob {
+    action_id: String,
+    spec: Option<HotkeySpec>,
+    reply: mpsc::Sender<HotkeyStartupStatus>,
+}
+
+extern "C" fn run_action_rebind_on_main(ctx: *mut c_void) {
+    // SAFETY: ctx 来自 rebind_action_hotkey 的 Box::into_raw。
+    let job = unsafe { Box::from_raw(ctx.cast::<ActionRebindJob>()) };
+    let Some(daemon) = MAC_DAEMON.get() else {
+        let _ = job.reply.send(HotkeyStartupStatus {
+            active_hotkey: None,
+            used_fallback: false,
+            conflict_note: Some("macOS 守护未初始化".into()),
+        });
+        return;
+    };
+
+    let (slot_id, prev_ref) = if let Ok(mut map) = daemon.action_hotkeys.lock() {
+        if let Some((slot, ptr)) = map.remove(&job.action_id) {
+            (slot, ptr.0)
+        } else {
+            let next = daemon
+                .next_action_slot
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (next, null_mut())
+        }
+    } else {
+        let _ = job.reply.send(HotkeyStartupStatus {
+            active_hotkey: None,
+            used_fallback: false,
+            conflict_note: Some("动态热键表锁失败".into()),
+        });
+        return;
+    };
+
+    if !prev_ref.is_null() {
+        // SAFETY: 释放当前动作旧 Carbon EventHotKeyRef。
+        unsafe {
+            let _ = UnregisterEventHotKey(prev_ref);
+        }
+    }
+
+    let status = match &job.spec {
+        None => HotkeyStartupStatus {
+            active_hotkey: None,
+            used_fallback: false,
+            conflict_note: None,
+        },
+        Some(spec) => match register_single_carbon_hotkey(slot_id, spec) {
+            Ok(new_ref) => {
+                if let Ok(mut map) = daemon.action_hotkeys.lock() {
+                    map.insert(job.action_id, (slot_id, SendPtr(new_ref)));
+                }
+                HotkeyStartupStatus {
+                    active_hotkey: Some(spec.display(true)),
+                    used_fallback: false,
+                    conflict_note: None,
+                }
+            }
+            Err(err) => {
+                if let Ok(mut map) = daemon.action_hotkeys.lock() {
+                    map.insert(job.action_id, (slot_id, SendPtr(null_mut())));
+                }
+                HotkeyStartupStatus {
+                    active_hotkey: None,
+                    used_fallback: false,
+                    conflict_note: Some(err),
+                }
+            }
+        },
+    };
     let _ = job.reply.send(status);
 }
 
@@ -794,6 +910,15 @@ extern "C" fn shutdown_on_main(_ctx: *mut c_void) {
                 let _ = UnregisterEventHotKey(g.0);
             }
             g.0 = null_mut();
+        }
+    }
+    if let Ok(mut map) = daemon.action_hotkeys.lock() {
+        for (_, (_, ptr)) in map.drain() {
+            if !ptr.0.is_null() {
+                unsafe {
+                    let _ = UnregisterEventHotKey(ptr.0);
+                }
+            }
         }
     }
     if let Ok(mut g) = daemon.status_item.lock()

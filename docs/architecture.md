@@ -6,7 +6,7 @@
 2. **顶层骨架恒定**：主窗口外框、顶栏输入区（`CommandBar`）、底栏动作坞（`ActionBar` / `Cmd+K` 面板）、主题 Token、焦点与自动回贴引擎由顶层统一接管，模块无权篡改全局视觉规范。
 3. **模块正交与故障隔离**：模块像卡带一样插在内核骨架上。模块之间**零直接代码依赖**；单个模块崩溃（Panic）、超时或报错会被内核舱壁（Bulkhead）原地熔断，绝不拖垮主程序或其他模块。
 4. **随时动态启停**：任何非底座模块均可一键开启或关闭。关闭后必须满足可自动化验收的零残留标准：无活动监听器、无已注册全局热键、无后台定时器、无存活 Worker 子进程、无搜索路由与动作暴露，并释放大型缓存资源。
-5. **逻辑与 UI 彻底解耦**：业务逻辑全部下沉为不依赖 `gpui` 的无头服务（Headless Service），UI 通过三级标准视图原语按需承载，一套逻辑同时服务「人类界面、搜索框直达、AI/MCP 调用」。
+5. **逻辑与 UI 彻底解耦**：业务逻辑全部下沉为不依赖 `gpui` 的无头服务（Headless Service），UI 通过三级标准视图原语按需承载，一套逻辑同时服务「人类界面、搜索框直达、后台快捷键调用」。
 
 ---
 
@@ -26,7 +26,6 @@ flowchart TB
         Router["混合路由器 (nucleo+pinyin 索引 / SmartDetector 嗅探 / 剪贴板秒荐)"]
         IntentBus["跨模块意图总线 (KernelIntent 能力路由，消除模块间硬依赖)"]
         Storage["命名空间隔离存储 (SQLite Scoped Store & 受管缓存目录)"]
-        McpHub["AI 运行时 & rmcp 动态工具网关 (仅暴露已启用模块)"]
     end
 
     subgraph SDK["统一模块契约层 (nookim-sdk)"]
@@ -80,7 +79,7 @@ flowchart TB
 当用户在模块设置中**关闭**某个模块时，内核按序执行原子卸载：
 1. 触发该模块的 `CancellationToken`，停止其后台监听/轮询任务（如停掉 `iroh` 节点）；
 2. 自动注销该模块注册的所有**全局快捷键**（如关闭窗口管理后，`⌃⌥←/→` 立即归还系统）；
-3. 从主搜索框 `Router`、`SmartDetector` 嗅探链以及 `rmcp` MCP Server 工具清单中移除；
+3. 从主搜索框 `Router` 与 `SmartDetector` 嗅探链中移除；
 4. 释放模块运行态内存（保留磁盘上的用户配置与历史数据，下次开启秒恢复）。
 
 ---
@@ -92,7 +91,7 @@ flowchart TB
 ### 1. 内部纵向切分：Headless Engine + Thin Surface
 - **`Engine`（无头逻辑层，纯 Rust，不引入 `gpui`）**：
   - 封装开源库（如 `fend-core`、`xcap`、`iroh`、`uni-ocr`、`fake`），实现纯数据输入输出。
-  - 同时作为三个入口的唯一底座：**UI 界面调用**、**后台快捷键静默调用**、**AI / MCP Tool 调用**。
+  - 同时作为两个入口的唯一底座：**UI 界面调用**、**后台快捷键静默调用**。
 - **`Surface`（视图映射层）**：
   - 不手写底层布局、边距、颜色或键盘事件，而是把 `Engine` 的状态声明为内核提供的 **三级标准 UI 形态（3-Tier UI Surfaces）** 之一。
 
@@ -101,7 +100,7 @@ flowchart TB
 | 视图层级 | 形态说明 | 模块需要写什么 UI 代码？ | 归属此层级的模块 |
 | :--- | :--- | :--- | :--- |
 | **Tier 1：内联 / 静默态**<br>`Inline & Headless` | 结果直接呈现在主搜索框下方的即时卡片或标准候选行，或纯后台快捷键静默执行 | **0 行 UI 布局代码**。<br>仅返回结构化的 `CandidateItem`、`InlineAnswerCard` 与 `Action` 列表。 | • 应用与常用文件夹直达<br>• 快捷搜索 (Quicklinks)<br>• 实时计算 / 汇率 / 单位换算<br>• 智能识别微工具 (时间戳/编码/色值)<br>• 窗口分屏管理 (快捷键静默+搜索列表) |
-| **Tier 2：标准壳模板态**<br>`Shell Templates` | 复用顶层基于 `gpui-component` 精调的 **5 套标准工作台模板**（支持 `StateStream` 响应式异步流刷新），键盘导航、`Cmd+K` 动作坞、主题样式全自动继承 | **不碰像素与样式**。<br>仅实现对应模板的数据源或异步状态流接口。 | • **`MasterDetail`（左列表+右预览）**：剪贴板历史、常用语 Snippets、开发端口/进程速查、Mock 假数据<br>• **`DualPane`（双栏输入/输出）**：JSON 格式化 (带高亮折叠)、文本翻译、文字统计<br>• **`MultiTabEditor`（多页签编辑）**：草稿纸<br>• **`DropGrid`（拖拽卡片托盘）**：暂存格 (Stash)、隔空传送 (Drop)<br>• **`StreamConsole`（流式时间线）**：Quick AI 与 Agent 多步工具串联 |
+| **Tier 2：标准壳模板态**<br>`Shell Templates` | 复用顶层基于 GPUI 精调的 **4 套标准工作台模板**（支持 `StateStream` 响应式异步流刷新），键盘导航、`Cmd+K` 动作坞、主题样式全自动继承 | **不碰像素与样式**。<br>仅实现对应模板的数据源或异步状态流接口。 | • **`MasterDetail`（左列表+右预览）**：剪贴板历史、常用语 Snippets、开发端口/进程速查、SSH 主机列表<br>• **`DualPane`（双栏输入/输出）**：本地 OCR/翻译对照卡片<br>• **`MultiTabEditor`（多页签编辑）**：草稿纸与融合文本工作台（含 JSON/编解码/时间戳/JWT/统计）<br>• **`DropGrid`（拖拽卡片托盘）**：暂存格 (Stash)、隔空传送 (Drop) |
 | **Tier 3：独立浮窗画布态**<br>`Custom GPUI Overlay` | 脱离主搜索面板、在屏幕任意位置绘制的透明全屏/置顶交互层 | **使用 GPUI 画布自绘交互区**，但复用顶层统一的 `Theme` Token、气泡组件与 `KernelIntent` 总线。 | • 截屏框选 + 钉图浮窗 + **点字 OCR / 原地翻译热区**<br>• 屏幕取色像素放大镜 (Eyedropper Loupe) |
 
 > 这套抽取方式的直接收益：**85% 以上的模块完全不需要自己排版画界面**，天然杜绝了不同模块字体、间距、快捷键手感不一致的问题；未来加一个新开发小工具，只需写百来行纯 Rust 逻辑填进 Tier 1 或 Tier 2 模板即可。
@@ -152,7 +151,7 @@ pub trait NookimModule: Send + Sync + 'static {
     /// 4. 执行具体动作（回车、Cmd+K 菜单项、全局热键或跨模块 Capability 调用）
     async fn execute(&self, action_id: &str, payload: Payload, ctx: &ModuleContext) -> Result<ActionOutcome>;
 
-    /// 5. 暴露给内置 AI Agent 与外部 rmcp MCP Server 的结构化工具定义
+    /// 5. 可选结构化工具元信息（预留扩展）
     fn tools(&self) -> Vec<ToolSpec> { Vec::new() }
 }
 ```
@@ -178,7 +177,7 @@ pub trait NookimModule: Send + Sync + 'static {
 | **Mock 假数据** | `fake` + `rand` + `uuid` | 一键生成中英文姓名、邮箱、手机号、地址、测试段落、UUID v4/v7 等开发测试数据 |
 | **进程与端口速查** | `listeners` (`0.6.1`) + `sysinfo` (`0.40.5`) | 跨平台原生 API 按需获取「TCP 监听端口 → PID → 进程元数据」，零外部子进程、支持进程树安全终止 |
 | **本地存储** | `rusqlite` + `serde` | 单文件本地 SQLite 存储（WAL 模式），按模块命名空间隔离历史、Snippets 与配置 |
-| **AI & MCP 协议** | `rmcp` + `reqwest` | 官方 Rust MCP SDK 暴露启用模块能力；流式调用大模型 API 驱动 Quick AI 与翻译润色 |
+| **内置 0-Key HTTP** | `ureq` (纯 Rust `rustls`) | 替代外部 `curl`/`curl.exe`：驱动 0-Key 天气（`ipwho.is` + `Open-Meteo`）与异步缓存汇率拉取 |
 
 ---
 
@@ -190,7 +189,7 @@ nookim/
 ├── crates/
 │   ├── nookim-app/             # 二进制入口：组装 Kernel、Shell 与编译进包的内生模块清单
 │   ├── nookim-sdk/             # 纯契约层：NookimModule Trait、UiSurface 数据模型、Intent、ToolSpec（零重依赖）
-│   ├── nookim-kernel/          # 微内核：Supervisor 启停与异常舱壁、Router、SmartDetector、ScopedStorage、rmcp 网关
+│   ├── nookim-kernel/          # 微内核：Supervisor 启停与异常舱壁、Router、SmartDetector、ScopedStorage
 │   ├── nookim-shell/           # 顶层 GPUI 交互壳：主浮窗、CommandBar、4 套标准模板渲染器、ActionPanel、Theme
 │   └── nookim-platform/        # 极薄 OS 适配层：macOS (objc2) 与 Windows (windows-rs) 窗口/分屏/图标/AutoPaste 实现
 └── modules/                    # 互相完全隔离的功能模块（均只依赖 nookim-sdk）
@@ -201,7 +200,7 @@ nookim/
     ├── mod-window-mgr/         # 窗口分屏管理（二分/三分/四角/多屏/恢复/应用忽略）
     ├── mod-clipboard/          # 剪贴板历史（文本/图片/置顶/隐私源忽略 + 高熵密钥外发熔断）
     ├── mod-snippets/           # 常用语与文本片段（主面板搜索与短码展开，不挂全局键盘记录钩子）
-    ├── mod-scratchpad/         # 多页签草稿纸
+    ├── mod-scratchpad/         # 多页签草稿纸与融合文本工作台（JSON/编解码/时间戳/JWT/统计）
     ├── mod-stash/              # 暂存格（临时文件拖拽托盘 + 原生拖出桥接 + 自动过期）
     ├── mod-drop/               # 隔空传送（iroh P2P 直连门控传文件与剪贴板）
     ├── mod-devtools/           # 纯文本开发微工具：JSON 格式化校验、文字统计、Mock 假数据
@@ -231,10 +230,7 @@ nookim/
    - 信令握手期间严禁直接推送 `iroh-blobs` 文件流；必须在超时窗口（`3s–5s`）内监测到 `ConnectionType::Direct` 升级成功后才放行数据面，超时仍处 `Relay` 则立即断开并提示直连失败；仅接受已配对信任簿（`Ed25519 NodeId`）设备的连接。
 7. **敏感凭据外发熔断**：
    - 本地嗅探命中疑似高熵凭据（PEM 私钥、`sk-`/`ghp_`/`AKIA`/Bearer Token/连接串密码）时，**硬性阻断向外部云端翻译或大模型 API 的上下文秒荐**。
-8. **MCP 最小暴露与物理按键确认**：
-   - **模块启用 ≠ MCP 暴露**（默认外部 MCP 零暴露，需按工具显式开启）。外部通过 `nookim mcp-stdio` 经当前用户专属权限的 Unix Domain Socket（`0600`）/ Windows Named Pipe 通信，**默认严禁监听 localhost TCP/HTTP 端口**。
-   - 进程终止（`mod-proc`）、后台截屏、剪贴板全量读取永久禁止外部 Agent 静默执行；任何敏感或变更类调用必须弹出桌角顶层物理确认卡。
-9. **双端平台层一致性的编译期与静态强制检查**：
+8. **双端平台层一致性的编译期与静态强制检查**：
    - `crates/nookim-platform` 中所有双端必选能力统一收口至 `PlatformHal` 或 `PlatformParity`（**禁止默认方法体**），确保 `MacPlatformHal`、`WindowsPlatformHal`、`FallbackPlatformHal` 缺任意一项即在编译期报错。
    - 仓库根目录 [AGENTS.md](../AGENTS.md) 与 [scripts/check-platform-parity.py](../scripts/check-platform-parity.py)（已接入 `.github/workflows/ci.yml`）强制拦截未分类的新增顶层 `pub fn`、默认方法体和过期豁免项；单平台能力（`windows-only` / `macos-only`）与已知缺口（`known-gap`，如 `resize_floating_window`）必须显式登记原因。
 
@@ -248,4 +244,4 @@ nookim/
 1. **Phase 1（对应 M0–M1）**：微内核骨架、Action/Hotkey/Config 底座与双端统一启动器。
 2. **Phase 2（对应 M2–M3）**：Windows 独有 Mac 键位 Worker、剪贴板历史 + 30 秒空态秒荐 + Auto-Paste 与基础开发识别。
 3. **Phase 3（对应 M4–M5）**：多屏框选截屏与桌面钉图、四层配置打包导入导出与双端个人安装分发。
-4. **Phase 4（V1 Later 演进）**：按需补齐窗口分屏、点字 OCR/翻译/取色、SSH 管理、暂存格 + `iroh` P2P 隔空传送及 Quick AI / 可选 `rmcp` MCP 薄壳。
+4. **Phase 4（V1 Later 演进，详见 [roadmap-next-phase.md](roadmap-next-phase.md)）**：窗口分屏、SSH 管理、融合草稿纸、常用语、暂存格、汇率/单位扩展、本地 OCR/翻译（外置按需下载）、`iroh 1.0` 统一链路与无账号配置自动同步。

@@ -10,6 +10,11 @@ gpui_platform.workspace = true
 image = { version = "0.25", default-features = false }
 mod-clipboard.workspace = true
 mod-launcher.workspace = true
+mod-scratchpad.workspace = true
+mod-snippets.workspace = true
+mod-ssh.workspace = true
+mod-stash.workspace = true
+mod-window-mgr.workspace = true
 nookim-kernel.workspace = true
 nookim-platform.workspace = true
 nookim-sdk.workspace = true

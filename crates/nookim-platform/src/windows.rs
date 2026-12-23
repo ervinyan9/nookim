@@ -17,8 +17,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
@@ -59,16 +60,16 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, FindWindowW, GWL_EXSTYLE, GetCursorPos,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, IsHungAppWindow, IsWindow, PostMessageW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
+    HWND_TOPMOST, IsHungAppWindow, IsWindow, IsZoomed, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use crate::windows_daemon::{DAEMON_WINDOW_CLASS, clipboard_owner_hwnd, wake_message_id};
 use crate::{
     AutoPasteOutcome, FrontmostWindowSnapshot, MonitorInfo, NOOKIM_INJECT_EXTRA_INFO,
-    PlatformError, PlatformHal, PlatformResult,
+    PlatformError, PlatformHal, PlatformResult, WindowRect,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -500,20 +501,219 @@ pub fn local_clock_label() -> String {
 }
 
 pub fn fetch_local_temp_short() -> Option<String> {
-    let out = Command::new("curl.exe")
-        .args(["-s", "--max-time", "4", "https://wttr.in/?format=%t"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    crate::weather::fetch_local_temp_short_http()
+}
+
+fn list_work_monitors_win32() -> Vec<MonitorInfo> {
+    let mut monitors: Vec<MonitorInfo> = Vec::new();
+    let ptr = (&mut monitors as *mut Vec<MonitorInfo>) as LPARAM;
+    // SAFETY: enum_monitor_cb 在当前调用内同步执行，monitors 指针全程有效。
+    unsafe {
+        EnumDisplayMonitors(null_mut(), null(), Some(enum_monitor_cb), ptr);
     }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let cleaned = raw.trim_start_matches('+').to_string();
-    if cleaned.is_empty() || cleaned.len() > 10 || !cleaned.contains('°') {
-        return None;
+    monitors.sort_by_key(|m| !m.is_primary);
+    monitors
+}
+
+fn resolve_target_hwnd_win32(target: &FrontmostWindowSnapshot) -> Option<HWND> {
+    if let Some(id) = target.window_id
+        && id != 0
+    {
+        let hwnd = id as usize as HWND;
+        if unsafe { IsWindow(hwnd) } != 0 {
+            return Some(hwnd);
+        }
     }
-    Some(cleaned)
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.is_null() && unsafe { IsWindow(fg) } != 0 {
+        Some(fg)
+    } else {
+        None
+    }
+}
+
+unsafe fn query_extended_frame_rect(hwnd: HWND) -> PlatformResult<RECT> {
+    let mut ext: RECT = unsafe { std::mem::zeroed() };
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&mut ext as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if hr == 0 && ext.right > ext.left && ext.bottom > ext.top {
+        return Ok(ext);
+    }
+    let mut raw: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetWindowRect(hwnd, &mut raw) } != 0 {
+        Ok(raw)
+    } else {
+        Err(PlatformError::System("读取窗口矩形失败".into()))
+    }
+}
+
+fn get_window_rect_win32(target: &FrontmostWindowSnapshot) -> PlatformResult<WindowRect> {
+    let hwnd = resolve_target_hwnd_win32(target)
+        .ok_or_else(|| PlatformError::System("未找到可操作的目标窗口".into()))?;
+    let r = unsafe { query_extended_frame_rect(hwnd)? };
+    Ok(WindowRect {
+        x: r.left,
+        y: r.top,
+        width: r.right - r.left,
+        height: r.bottom - r.top,
+    })
+}
+
+fn set_window_rect_win32(target: &FrontmostWindowSnapshot, rect: WindowRect) -> PlatformResult<()> {
+    let hwnd = resolve_target_hwnd_win32(target)
+        .ok_or_else(|| PlatformError::System("未找到可操作的目标窗口".into()))?;
+
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid != 0 {
+        let (_, privilege) = inspect_pid_win32(pid);
+        if privilege == TargetPrivilege::Elevated {
+            return Err(PlatformError::PermissionDenied(
+                "目标窗口权限高于桌角，无法调整位置".into(),
+            ));
+        }
+    }
+
+    unsafe {
+        if IsZoomed(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut raw: RECT = std::mem::zeroed();
+        let mut ext: RECT = std::mem::zeroed();
+        let has_raw = GetWindowRect(hwnd, &mut raw) != 0;
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&mut ext as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        );
+        let (pad_l, pad_t, pad_r, pad_b) = if has_raw && hr == 0 {
+            (
+                ext.left - raw.left,
+                ext.top - raw.top,
+                raw.right - ext.right,
+                raw.bottom - ext.bottom,
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+        let adj_x = rect.x - pad_l;
+        let adj_y = rect.y - pad_t;
+        let adj_w = rect.width.max(100) + pad_l + pad_r;
+        let adj_h = rect.height.max(80) + pad_t + pad_b;
+        let ok = SetWindowPos(
+            hwnd,
+            null_mut(),
+            adj_x,
+            adj_y,
+            adj_w,
+            adj_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        if ok == 0 {
+            return Err(PlatformError::System("SetWindowPos 调用失败".into()));
+        }
+    }
+    Ok(())
+}
+
+#[windows_core::implement(windows::Win32::System::Ole::IDropSource)]
+struct NookimDropSource;
+
+impl windows::Win32::System::Ole::IDropSource_Impl for NookimDropSource_Impl {
+    fn QueryContinueDrag(
+        &self,
+        fescapepressed: windows::core::BOOL,
+        grfkeystate: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS,
+    ) -> windows::core::HRESULT {
+        use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, S_OK};
+        use windows::Win32::System::SystemServices::MK_LBUTTON;
+        if fescapepressed.as_bool() {
+            DRAGDROP_S_CANCEL
+        } else if !grfkeystate.contains(MK_LBUTTON) {
+            DRAGDROP_S_DROP
+        } else {
+            S_OK
+        }
+    }
+
+    fn GiveFeedback(
+        &self,
+        _dweffect: windows::Win32::System::Ole::DROPEFFECT,
+    ) -> windows::core::HRESULT {
+        windows::Win32::Foundation::DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+fn start_native_file_drag_win32(
+    _raw_window_id: isize,
+    paths: &[std::path::PathBuf],
+) -> PlatformResult<()> {
+    use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
+    use windows::Win32::System::Ole::{
+        DROPEFFECT, DROPEFFECT_COPY, DoDragDrop, IDropSource, OleInitialize, OleUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        BHID_DataObject, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
+    };
+    use windows::core::PCWSTR;
+
+    if paths.is_empty() {
+        return Err(PlatformError::System("没有可拖出的文件".into()));
+    }
+    let valid: Vec<&std::path::PathBuf> = paths.iter().filter(|p| p.exists()).collect();
+    if valid.is_empty() {
+        return Err(PlatformError::System("文件不存在，无法拖出".into()));
+    }
+
+    unsafe {
+        let ole_ok = OleInitialize(None).is_ok();
+        let mut pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(valid.len());
+        for p in valid {
+            let wide = to_wide(&p.to_string_lossy());
+            let mut pidl: *mut ITEMIDLIST = null_mut();
+            if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_ok()
+                && !pidl.is_null()
+            {
+                pidls.push(pidl);
+            }
+        }
+        let result = if pidls.is_empty() {
+            Err(PlatformError::System("构建 Shell 文件对象失败".into()))
+        } else {
+            let const_pidls: Vec<*const ITEMIDLIST> =
+                pidls.iter().map(|&p| p as *const ITEMIDLIST).collect();
+            let res = SHCreateShellItemArrayFromIDLists(&const_pidls)
+                .and_then(|arr| arr.BindToHandler::<_, IDataObject>(None, &BHID_DataObject));
+            match res {
+                Ok(data_obj) => {
+                    let drop_source: IDropSource = NookimDropSource.into();
+                    let mut effect = DROPEFFECT(0);
+                    let hr = DoDragDrop(&data_obj, &drop_source, DROPEFFECT_COPY, &mut effect);
+                    if hr.is_ok() {
+                        Ok(())
+                    } else {
+                        Err(PlatformError::System(format!("DoDragDrop 失败: {hr:?}")))
+                    }
+                }
+                Err(e) => Err(PlatformError::System(format!("创建拖拽数据失败: {e}"))),
+            }
+        };
+        for pidl in pidls {
+            CoTaskMemFree(Some(pidl.cast()));
+        }
+        if ole_ok {
+            OleUninitialize();
+        }
+        result
+    }
 }
 
 pub fn clipboard_sequence_number() -> u32 {
@@ -1172,5 +1372,24 @@ impl crate::PlatformParity for WindowsPlatformHal {
 
     fn hide_native_window(raw_window_id: isize, restore_target: Option<u64>) {
         hide_native_window(raw_window_id, restore_target);
+    }
+
+    fn list_work_monitors() -> Vec<MonitorInfo> {
+        list_work_monitors_win32()
+    }
+
+    fn get_window_rect(target: &FrontmostWindowSnapshot) -> PlatformResult<WindowRect> {
+        get_window_rect_win32(target)
+    }
+
+    fn set_window_rect(target: &FrontmostWindowSnapshot, rect: WindowRect) -> PlatformResult<()> {
+        set_window_rect_win32(target, rect)
+    }
+
+    fn start_native_file_drag(
+        raw_window_id: isize,
+        paths: &[std::path::PathBuf],
+    ) -> PlatformResult<()> {
+        start_native_file_drag_win32(raw_window_id, paths)
     }
 }

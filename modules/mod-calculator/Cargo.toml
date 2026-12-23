@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 nookim-sdk.workspace = true
+serde_json.workspace = true
+ureq.workspace = true

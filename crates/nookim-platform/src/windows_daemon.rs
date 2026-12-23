@@ -54,6 +54,7 @@ pub const WM_NOOKIM_SHUTDOWN: u32 = WM_APP + 13;
 pub const WM_NOOKIM_REBIND_HOTKEY: u32 = WM_APP + 14;
 pub const WM_NOOKIM_REBIND_SCREENSHOT_HOTKEY: u32 = WM_APP + 15;
 pub const WM_NOOKIM_REBIND_CLIPBOARD_HOTKEY: u32 = WM_APP + 16;
+pub const WM_NOOKIM_REBIND_ACTION_HOTKEY: u32 = WM_APP + 17;
 
 const HOTKEY_ID_LAUNCHER: i32 = 1;
 const HOTKEY_ID_SCREENSHOT: i32 = 2;
@@ -99,6 +100,7 @@ const MENU_ID_KEYMAP_STOP: u32 = 1005;
 const MENU_ID_QUIT: u32 = 1009;
 
 type RebindRequest = (Option<HotkeySpec>, mpsc::Sender<HotkeyStartupStatus>);
+type ActionRebindRequest = (String, Option<HotkeySpec>, mpsc::Sender<HotkeyStartupStatus>);
 
 struct DaemonThreadState {
     tx: mpsc::Sender<PlatformEvent>,
@@ -114,10 +116,13 @@ struct DaemonThreadState {
     light_taskbar: bool,
     last_tray_toggle_tick: u32,
     last_tray_menu_tick: u32,
+    action_hotkeys: std::collections::HashMap<String, i32>,
+    next_action_hotkey_id: i32,
     shared_tray_update: Arc<Mutex<(TrayState, String)>>,
     shared_rebind_req: Arc<Mutex<Option<RebindRequest>>>,
     shared_screenshot_rebind_req: Arc<Mutex<Option<RebindRequest>>>,
     shared_clipboard_rebind_req: Arc<Mutex<Option<RebindRequest>>>,
+    shared_action_rebind_queue: Arc<Mutex<Vec<ActionRebindRequest>>>,
 }
 
 thread_local! {
@@ -131,6 +136,7 @@ pub struct WindowsDaemonController {
     shared_rebind_req: Arc<Mutex<Option<RebindRequest>>>,
     shared_screenshot_rebind_req: Arc<Mutex<Option<RebindRequest>>>,
     shared_clipboard_rebind_req: Arc<Mutex<Option<RebindRequest>>>,
+    shared_action_rebind_queue: Arc<Mutex<Vec<ActionRebindRequest>>>,
 }
 
 impl WindowsDaemonController {
@@ -197,6 +203,31 @@ impl WindowsDaemonController {
             })
     }
 
+    pub fn rebind_action_hotkey(
+        &self,
+        action_id: &str,
+        spec: Option<&HotkeySpec>,
+    ) -> HotkeyStartupStatus {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if let Ok(mut guard) = self.shared_action_rebind_queue.lock() {
+            guard.push((action_id.to_string(), spec.cloned(), reply_tx));
+        }
+        if let Ok(hwnd_guard) = self.hwnd_raw.lock()
+            && let Some(raw) = *hwnd_guard
+        {
+            unsafe {
+                PostMessageW(raw as HWND, WM_NOOKIM_REBIND_ACTION_HOTKEY, 0, 0);
+            }
+        }
+        reply_rx
+            .recv_timeout(std::time::Duration::from_millis(800))
+            .unwrap_or(HotkeyStartupStatus {
+                active_hotkey: None,
+                used_fallback: false,
+                conflict_note: Some("动态热键重绑超时".into()),
+            })
+    }
+
     pub fn set_tray_state(&self, state: TrayState, tooltip: &str) {
         if let Ok(mut guard) = self.shared_tray_update.lock() {
             *guard = (state, tooltip.to_string());
@@ -252,12 +283,15 @@ pub fn start_windows_daemon(
         Arc::new(Mutex::new(None));
     let shared_clipboard_rebind_req: Arc<Mutex<Option<RebindRequest>>> =
         Arc::new(Mutex::new(None));
+    let shared_action_rebind_queue: Arc<Mutex<Vec<ActionRebindRequest>>> =
+        Arc::new(Mutex::new(Vec::new()));
 
     let hwnd_slot = hwnd_raw.clone();
     let tray_update_slot = shared_tray_update.clone();
     let rebind_req_slot = shared_rebind_req.clone();
     let screenshot_rebind_slot = shared_screenshot_rebind_req.clone();
     let clipboard_rebind_slot = shared_clipboard_rebind_req.clone();
+    let action_rebind_slot = shared_action_rebind_queue.clone();
 
     thread::Builder::new()
         .name("nookim-win-daemon".into())
@@ -403,10 +437,13 @@ pub fn start_windows_daemon(
                     light_taskbar,
                     last_tray_toggle_tick: 0,
                     last_tray_menu_tick: 0,
+                    action_hotkeys: std::collections::HashMap::new(),
+                    next_action_hotkey_id: 100,
                     shared_tray_update: tray_update_slot,
                     shared_rebind_req: rebind_req_slot,
                     shared_screenshot_rebind_req: screenshot_rebind_slot,
                     shared_clipboard_rebind_req: clipboard_rebind_slot,
+                    shared_action_rebind_queue: action_rebind_slot,
                 });
             });
 
@@ -428,6 +465,13 @@ pub fn start_windows_daemon(
                 let _ = RemoveClipboardFormatListener(hwnd);
             }
             UnregisterHotKey(hwnd, HOTKEY_ID_LAUNCHER);
+            DAEMON_STATE.with(|cell| {
+                if let Some(st) = cell.borrow().as_ref() {
+                    for &id in st.action_hotkeys.values() {
+                        UnregisterHotKey(hwnd, id);
+                    }
+                }
+            });
             UnregisterHotKey(hwnd, HOTKEY_ID_SCREENSHOT);
             UnregisterHotKey(hwnd, HOTKEY_ID_CLIPBOARD);
             remove_tray_icon(hwnd);
@@ -479,6 +523,7 @@ pub fn start_windows_daemon(
             shared_rebind_req,
             shared_screenshot_rebind_req,
             shared_clipboard_rebind_req,
+            shared_action_rebind_queue,
         },
     )
 }
@@ -638,6 +683,19 @@ unsafe extern "system" fn daemon_wnd_proc(
                         let _ = st.tx.send(PlatformEvent::ToggleClipboard { frontmost });
                     }
                 });
+            } else if id >= 100 {
+                let frontmost = snapshot_frontmost_win32();
+                DAEMON_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow().as_ref()
+                        && let Some(action_id) = st.action_hotkeys.iter().find_map(|(k, &v)| {
+                            if v == id { Some(k.clone()) } else { None }
+                        })
+                    {
+                        let _ = st
+                            .tx
+                            .send(PlatformEvent::ActionHotkey { action_id, frontmost });
+                    }
+                });
             }
             0
         }
@@ -740,6 +798,13 @@ unsafe extern "system" fn daemon_wnd_proc(
                     if let Some((new_spec, reply_tx)) = req {
                         unsafe {
                             UnregisterHotKey(hwnd, HOTKEY_ID_LAUNCHER);
+            DAEMON_STATE.with(|cell| {
+                if let Some(st) = cell.borrow().as_ref() {
+                    for &id in st.action_hotkeys.values() {
+                        UnregisterHotKey(hwnd, id);
+                    }
+                }
+            });
                         }
                         let status = match new_spec.as_ref() {
                             Some(spec) => match unsafe {
@@ -870,6 +935,54 @@ unsafe extern "system" fn daemon_wnd_proc(
                             .active_hotkey
                             .clone()
                             .unwrap_or_else(|| "未绑定".into());
+                        let _ = reply_tx.send(status);
+                    }
+                }
+            });
+            0
+        }
+        WM_NOOKIM_REBIND_ACTION_HOTKEY => {
+            DAEMON_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    let jobs: Vec<ActionRebindRequest> = st
+                        .shared_action_rebind_queue
+                        .lock()
+                        .ok()
+                        .map(|mut g| std::mem::take(&mut *g))
+                        .unwrap_or_default();
+                    for (action_id, new_spec, reply_tx) in jobs {
+                        let slot_id = if let Some(&existing) = st.action_hotkeys.get(&action_id) {
+                            existing
+                        } else {
+                            let id = st.next_action_hotkey_id;
+                            st.next_action_hotkey_id += 1;
+                            st.action_hotkeys.insert(action_id.clone(), id);
+                            id
+                        };
+                        unsafe {
+                            UnregisterHotKey(hwnd, slot_id);
+                        }
+                        let status = match new_spec.as_ref() {
+                            Some(spec) => match unsafe {
+                                register_hotkey_once(hwnd, slot_id, spec)
+                            } {
+                                Ok(label) => HotkeyStartupStatus {
+                                    active_hotkey: Some(label),
+                                    used_fallback: false,
+                                    conflict_note: None,
+                                },
+                                Err(err) => HotkeyStartupStatus {
+                                    active_hotkey: None,
+                                    used_fallback: false,
+                                    conflict_note: Some(err),
+                                },
+                            },
+                            None => HotkeyStartupStatus {
+                                active_hotkey: None,
+                                used_fallback: false,
+                                conflict_note: None,
+                            },
+                        };
                         let _ = reply_tx.send(status);
                     }
                 }
