@@ -7450,7 +7450,7 @@ mod tests {
             id: "proc.20569".into(),
             icon: "web".into(),
             icon_image: None,
-            title: ":3010 · shengfang/web (bun)".into(),
+            title: ":3010 · acme/web (bun)".into(),
             meta: Some("PID 20569 · +4 端口 · 1.1 GB".into()),
             inline_answer: Some("http://localhost:3010".into()),
             score: 860,
@@ -7463,7 +7463,7 @@ mod tests {
                 requires_confirmation: false,
             },
             secondary_actions: vec![nookim_sdk::Action {
-                id: "open_cwd::/opt/projects/shengfang".into(),
+                id: "open_cwd::/opt/projects/acme".into(),
                 label: "打开目录".into(),
                 icon: "folder".into(),
                 shortcut: None,
@@ -7473,7 +7473,7 @@ mod tests {
 
         let parsed = parse_proc_row(&hit);
         assert_eq!(parsed.port.as_deref(), Some(":3010"));
-        assert_eq!(parsed.name, "shengfang/web");
+        assert_eq!(parsed.name, "acme/web");
         assert_eq!(parsed.runtime.as_deref(), Some("bun"));
         assert_eq!(parsed.extra_ports.as_deref(), Some("+4"));
         assert_eq!(parsed.memory.as_deref(), Some("1.1 GB"));
@@ -7482,7 +7482,7 @@ mod tests {
         assert!(!parsed.is_orphan);
         assert_eq!(
             selected_proc_footer_context(&hit),
-            "localhost:3010 · /opt/projects/shengfang"
+            "localhost:3010 · /opt/projects/acme"
         );
     }
 

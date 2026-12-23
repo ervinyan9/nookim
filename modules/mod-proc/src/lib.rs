@@ -1463,37 +1463,37 @@ mod tests {
     fn friendly_display_name_handles_home_app_bundles_and_monorepos() {
         assert_eq!(
             friendly_display_name_with_home(
-                "uuyc-mux",
-                "uuyc-mux",
-                Some("/Users/ervin"),
-                Some("/Users/ervin")
+                "ssh",
+                "ssh",
+                Some("/Users/dev"),
+                Some("/Users/dev")
             ),
-            "uuyc-mux"
+            "ssh"
         );
         assert_eq!(
             friendly_display_name_with_home(
-                "UURemoteServer",
+                "HelperAgent",
                 "",
-                Some("/Applications/UURemoteServer.app/Contents/MacOS"),
-                Some("/Users/ervin")
+                Some("/Applications/HelperAgent.app/Contents/MacOS"),
+                Some("/Users/dev")
             ),
-            "UURemoteServer"
+            "HelperAgent"
         );
         assert_eq!(
             friendly_display_name_with_home(
                 "node",
                 "node server.js",
-                Some("/Users/ervin/projects/shengfang/apps/web"),
-                Some("/Users/ervin")
+                Some("/Users/dev/projects/acme-monorepo/apps/web"),
+                Some("/Users/dev")
             ),
-            "shengfang/web (node)"
+            "acme-monorepo/web (node)"
         );
         assert_eq!(
             friendly_display_name_with_home(
                 "node",
                 "node index.js",
-                Some("/Users/ervin/Library/Application Support/MySuite/Data"),
-                Some("/Users/ervin")
+                Some("/Users/dev/Library/Application Support/MySuite/Data"),
+                Some("/Users/dev")
             ),
             "MySuite (node)"
         );
