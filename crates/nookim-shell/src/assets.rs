@@ -1,9 +1,60 @@
 use std::borrow::Cow;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use gpui::{AssetSource, Result, SharedString};
 
-/// 内置矢量资产源：严格对齐 design/brand/master/mark.svg 与 design/design-kit.html 的 20×20 Solid-First 图标体系。
-pub struct NookimAssets;
+/// 矢量资产源：支持 `~/.nookim/icons/<pack>/` → `~/.nookim/icons/` 自定义 SVG 覆盖，缺失时回退至内置矢量图标。
+pub struct NookimAssets {
+    config_dir: PathBuf,
+    active_icon_pack: Arc<RwLock<Option<String>>>,
+}
+
+impl NookimAssets {
+    pub fn new(config_dir: PathBuf, active_icon_pack: Arc<RwLock<Option<String>>>) -> Self {
+        Self {
+            config_dir,
+            active_icon_pack,
+        }
+    }
+
+    fn try_load_override(&self, rel: &str) -> Option<Vec<u8>> {
+        if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
+            return None;
+        }
+        let icons_root = self.config_dir.join("icons");
+        let basename = Path::new(rel).file_name().and_then(|n| n.to_str());
+        let pack_opt = self.active_icon_pack.read().ok().and_then(|g| g.clone());
+
+        if let Some(pack) = pack_opt
+            && !pack.is_empty()
+            && !pack.contains("..")
+            && !pack.contains('/')
+            && !pack.contains('\\')
+        {
+            let pack_dir = icons_root.join(&pack);
+            if let Ok(bytes) = fs::read(pack_dir.join(rel)) {
+                return Some(bytes);
+            }
+            if let Some(base) = basename
+                && let Ok(bytes) = fs::read(pack_dir.join(base))
+            {
+                return Some(bytes);
+            }
+        }
+
+        if let Ok(bytes) = fs::read(icons_root.join(rel)) {
+            return Some(bytes);
+        }
+        if let Some(base) = basename
+            && let Ok(bytes) = fs::read(icons_root.join(base))
+        {
+            return Some(bytes);
+        }
+        None
+    }
+}
 
 const BRAND_MARK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
   <path d="M5 19V8A3 3 0 0 1 8 5H19" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
@@ -41,6 +92,29 @@ const ICON_EXTERNAL_LINK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" vi
 const ICON_ARROW_LEFT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
   <path d="M16 10H4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
   <path d="M9.5 5 4.5 10l5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_ARROW_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
+  <path d="M4 10h11.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+  <path d="M10.5 5l5 5-5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_TRANSLATE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M3.5 6.2h10.2M8.6 3.5v2.7M11.6 6.2c-.9 3.7-3.4 6.5-7.3 8.1M5.8 8.4c1.8 2.1 3.9 3.9 6.5 5.2" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M13.5 20.2l3.6-8.6 3.6 8.6M14.8 17.4h4.6" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_SCAN_TEXT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8 10h8M8 14h5.2" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/>
+</svg>"#;
+
+const ICON_REFRESH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3.5V8h-4.5" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_SWAP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M5 8.5h14m-3.4-3.4L19 8.5l-3.4 3.4M19 15.5H5m3.4-3.4L5 15.5l3.4 3.4" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"#;
 
 const ICON_FOLDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none">
@@ -181,11 +255,148 @@ const ICON_PIPETTE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
   <path d="M12.2 6.8 5.2 13.8l-1.7 2.7 2.7-1.7 7-7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"#;
 
+const ICON_BOOK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M12 6Q6 2 2 5v14q4-3 10 0 6-3 10 0V5q-4-3-10 1v13" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_HISTORY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M3 12a9 9 0 1 0 2-6L3 9m0-6v6h6m3-2v5l3 2" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+</svg>"#;
+
+const ICON_CHEVRON_LEFT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_CHEVRON_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_CHEVRON_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_CHEVRON_UP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M6 15l6-6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_CHAT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M4 4h16v13H9l-5 4z" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_LINK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M9 15l6-6M11 6l2-2a5 5 0 0 1 7 7l-3 3M13 18l-2 2a5 5 0 0 1-7-7l3-3" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_TAG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M3 3h9l10 10-9 9L3 12ZM8 8h.1" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_IMAGE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M3 4h18v16H3ZM3 17l5-5 4 4 4-5 5 6" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="8.5" cy="8.5" r="1.4" fill="currentColor"/>
+</svg>"#;
+
+const ICON_CODE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M7 7l-5 5 5 5M17 7l5 5-5 5M14 3l-4 18" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_SUN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <circle cx="12" cy="12" r="4.5" stroke="currentColor" stroke-width="1.85"/>
+  <path d="M12 2.5v2.2m0 14.6v2.2M2.5 12h2.2m14.6 0h2.2M5.3 5.3l1.6 1.6m10.2 10.2 1.6 1.6M5.3 18.7l1.6-1.6m10.2-10.2 1.6-1.6" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/>
+</svg>"#;
+
+const ICON_MOON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M20 14a9 9 0 0 1-10-11 9 9 0 1 0 10 11Z" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_FOLLOW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M4 5v10h15m-5-5 5 5-5 5" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_STOP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/>
+</svg>"#;
+
+const ICON_ENTER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M20 5v10H4m5-5-5 5 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_LAYERS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M3 8l9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_STAR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M12 2l3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1z" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_MOUSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M4 3l7 18 3-7 7-3zM14 14l6 6" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_TREND: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M3 18l6-7 4 4 8-10m-7 0h7v7" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_FILM: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M3 5h18v14H3Zm7 4 5 3-5 3z" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_SPLIT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M4 12h5c5 0 3-7 8-7h4m-4-4 4 4-4 4M9 12c5 0 3 7 8 7h4m-4-4 4 4-4 4" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_CORNER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M3 4v16h17M8 4v11h12M13 4v6h7" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_EYE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="12" cy="12" r="2.75" stroke="currentColor" stroke-width="1.85"/>
+</svg>"#;
+
+const ICON_INFO: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.85"/>
+  <path d="M12 11v5m0-8h.01" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+const ICON_LEX_ART: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 132 84" fill="none">
+  <path d="M19 54 68 29l42 20-49 26Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+  <path d="M19 48 68 23l42 20-49 26Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+  <path d="M19 42 68 17l42 20-49 26Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="m35 42 27-14m-19 18 17-9m-9 13 12-6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+  <circle cx="85" cy="30" r="18" stroke="currentColor" stroke-width="2.3"/>
+  <path d="M80 27c0-6 10-6 10-1 0 4-5 4-5 8m0 4v.4" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/>
+  <path d="m99 43 16 16" stroke="currentColor" stroke-width="5.2" stroke-linecap="round"/>
+</svg>"#;
+
+const ICON_LEX_WORDMARK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 907 380" fill="currentColor">
+  <path d="M28 96C24 57 48 28 87 30C123 32 140 56 129 103L115 159C154 129 191 31 248 19C286 11 312 43 292 80C268 122 202 155 161 181C183 211 205 274 264 301C295 315 288 350 258 357C210 368 169 341 142 291L103 221C94 288 80 338 37 336C4 334 -5 312 4 274C20 207 34 149 28 96Z"/>
+  <path fill-rule="evenodd" d="M321 221C341 254 378 229 402 213C426 197 444 217 432 245C415 284 372 301 327 298C260 292 225 245 237 185C250 123 310 81 373 93C415 101 437 131 430 163C422 199 376 223 321 221ZM314 186C355 181 371 162 362 148C354 135 319 147 314 186Z"/>
+  <path d="M450 229C447 167 474 35 516 11C550 -8 584 20 571 62C553 119 529 171 533 218C536 255 554 267 528 289C495 315 452 290 450 229Z"/>
+  <path d="M563 281C556 241 561 194 582 163C604 130 651 149 650 182C649 209 636 230 643 269C650 301 658 331 622 340C592 348 569 323 563 281Z"/>
+  <ellipse cx="625" cy="80" rx="43" ry="50" transform="rotate(-22 625 80)"/>
+  <path d="M662 220C664 156 684 52 720 26C760 -4 800 26 781 77C758 138 742 168 745 217C746 244 763 268 731 284C693 303 660 274 662 220Z"/>
+  <path d="M767 225C770 175 794 118 833 124C882 132 840 192 854 231C861 251 896 228 902 256C912 300 837 323 794 296C773 283 765 254 767 225Z"/>
+  <ellipse cx="857" cy="55" rx="44" ry="52" transform="rotate(-22 857 55)"/>
+</svg>"#;
+
+const ICON_LEX_STAR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="currentColor">
+  <path d="M18.17 13.5C18.95 5.7 20.4 2.3 24.75 1.7C29.1 1.1 31.5 4.25 35.5 10.25C37.5 13.25 39.5 13.65 43.1 12.75C54.7 9.85 59.15 8.8 61.6 13.4C64.05 18 60.3 21.95 52.1 30.65C49.8 33.09 49.52 34.6 50.8 37.8C53.6 44.8 54.3 48.2 50.85 51.45C47.4 54.7 43.6 53.16 36.55 49.92C33.55 48.54 31.7 48.85 28.9 51.65C20.3 60.25 16.6 63.85 11.9 61.15C7.2 58.45 8.48 54.1 10.75 44.35C11.55 40.91 11 39.35 7.95 37.55C2.95 34.6 .85 32.1 1.55 27.9C2.25 23.7 5.45 22 13.3 19.8C16.55 18.89 17.8 17.2 18.17 13.5Z"/>
+</svg>"#;
+
 /// 将模块返回的短图标代号映射为内置矢量路径。
 pub fn resolve_icon_path(icon_key: &str) -> &'static str {
     match icon_key {
         "web" | "globe" | "url" => "icons/globe.svg",
         "sh" | "terminal" | "cmd" | "run" => "icons/terminal.svg",
+        "code" | "dev" => "icons/code.svg",
+        "layers" | "db" | "data" => "icons/layers.svg",
+        "link" | "tunnel" | "net" => "icons/link.svg",
+        "laptop" | "sys" => "icons/laptop.svg",
         "ax" | "shield" | "perm" => "icons/shield.svg",
         "cap" | "crop" | "capture" => "icons/crop.svg",
         "folder" | "dir" | "workspace" => "icons/folder.svg",
@@ -200,6 +411,10 @@ pub fn resolve_icon_path(icon_key: &str) -> &'static str {
         "braces" | "json" => "icons/braces.svg",
         "clock" | "timestamp" => "icons/clock.svg",
         "sparkles" => "icons/sparkles.svg",
+        "scan-text" | "ocr" => "icons/scan-text.svg",
+        "translate" => "icons/translate.svg",
+        "refresh" => "icons/refresh.svg",
+        "swap" => "icons/swap.svg",
         "copy" => "icons/copy.svg",
         "bookmark" | "bm" => "icons/bookmark.svg",
         "alert" | "warn" => "icons/alert-triangle.svg",
@@ -210,6 +425,9 @@ pub fn resolve_icon_path(icon_key: &str) -> &'static str {
 
 impl AssetSource for NookimAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(custom) = self.try_load_override(path) {
+            return Ok(Some(Cow::Owned(custom)));
+        }
         let bytes: Option<&'static [u8]> = match path {
             "brand/mark.svg" => Some(BRAND_MARK_SVG),
             "icons/search.svg" => Some(ICON_SEARCH),
@@ -219,6 +437,11 @@ impl AssetSource for NookimAssets {
             "icons/settings.svg" => Some(ICON_SETTINGS),
             "icons/external-link.svg" => Some(ICON_EXTERNAL_LINK),
             "icons/arrow-left.svg" => Some(ICON_ARROW_LEFT),
+            "icons/arrow-right.svg" => Some(ICON_ARROW_RIGHT),
+            "icons/translate.svg" => Some(ICON_TRANSLATE),
+            "icons/scan-text.svg" => Some(ICON_SCAN_TEXT),
+            "icons/refresh.svg" => Some(ICON_REFRESH),
+            "icons/swap.svg" => Some(ICON_SWAP),
             "icons/folder.svg" => Some(ICON_FOLDER),
             "icons/layout-grid.svg" => Some(ICON_LAYOUT_GRID),
             "icons/crop.svg" => Some(ICON_CROP),
@@ -248,6 +471,35 @@ impl AssetSource for NookimAssets {
             "icons/bookmark.svg" => Some(ICON_BOOKMARK),
             "icons/step.svg" => Some(ICON_STEP),
             "icons/pipette.svg" => Some(ICON_PIPETTE),
+            "icons/book.svg" => Some(ICON_BOOK),
+            "icons/history.svg" => Some(ICON_HISTORY),
+            "icons/plus.svg" => Some(ICON_PLUS),
+            "icons/chevron-left.svg" => Some(ICON_CHEVRON_LEFT),
+            "icons/chevron-right.svg" => Some(ICON_CHEVRON_RIGHT),
+            "icons/chevron-down.svg" => Some(ICON_CHEVRON_DOWN),
+            "icons/chevron-up.svg" => Some(ICON_CHEVRON_UP),
+            "icons/chat.svg" => Some(ICON_CHAT),
+            "icons/link.svg" => Some(ICON_LINK),
+            "icons/tag.svg" => Some(ICON_TAG),
+            "icons/image.svg" => Some(ICON_IMAGE),
+            "icons/code.svg" => Some(ICON_CODE),
+            "icons/sun.svg" => Some(ICON_SUN),
+            "icons/moon.svg" => Some(ICON_MOON),
+            "icons/follow.svg" => Some(ICON_FOLLOW),
+            "icons/stop.svg" => Some(ICON_STOP),
+            "icons/enter.svg" => Some(ICON_ENTER),
+            "icons/layers.svg" => Some(ICON_LAYERS),
+            "icons/star.svg" => Some(ICON_STAR),
+            "icons/mouse.svg" => Some(ICON_MOUSE),
+            "icons/trend.svg" => Some(ICON_TREND),
+            "icons/film.svg" => Some(ICON_FILM),
+            "icons/split.svg" => Some(ICON_SPLIT),
+            "icons/corner.svg" => Some(ICON_CORNER),
+            "icons/eye.svg" => Some(ICON_EYE),
+            "icons/info.svg" => Some(ICON_INFO),
+            "icons/lex-art.svg" => Some(ICON_LEX_ART),
+            "icons/lex-wordmark.svg" => Some(ICON_LEX_WORDMARK),
+            "icons/lex-star.svg" => Some(ICON_LEX_STAR),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -263,6 +515,11 @@ impl AssetSource for NookimAssets {
             "icons/settings.svg".into(),
             "icons/external-link.svg".into(),
             "icons/arrow-left.svg".into(),
+            "icons/arrow-right.svg".into(),
+            "icons/translate.svg".into(),
+            "icons/scan-text.svg".into(),
+            "icons/refresh.svg".into(),
+            "icons/swap.svg".into(),
             "icons/folder.svg".into(),
             "icons/layout-grid.svg".into(),
             "icons/crop.svg".into(),
@@ -292,6 +549,34 @@ impl AssetSource for NookimAssets {
             "icons/bookmark.svg".into(),
             "icons/step.svg".into(),
             "icons/pipette.svg".into(),
+            "icons/book.svg".into(),
+            "icons/history.svg".into(),
+            "icons/plus.svg".into(),
+            "icons/chevron-right.svg".into(),
+            "icons/chevron-down.svg".into(),
+            "icons/chevron-up.svg".into(),
+            "icons/chat.svg".into(),
+            "icons/link.svg".into(),
+            "icons/tag.svg".into(),
+            "icons/image.svg".into(),
+            "icons/code.svg".into(),
+            "icons/sun.svg".into(),
+            "icons/moon.svg".into(),
+            "icons/follow.svg".into(),
+            "icons/stop.svg".into(),
+            "icons/enter.svg".into(),
+            "icons/layers.svg".into(),
+            "icons/star.svg".into(),
+            "icons/mouse.svg".into(),
+            "icons/trend.svg".into(),
+            "icons/film.svg".into(),
+            "icons/split.svg".into(),
+            "icons/corner.svg".into(),
+            "icons/eye.svg".into(),
+            "icons/info.svg".into(),
+            "icons/lex-art.svg".into(),
+            "icons/lex-wordmark.svg".into(),
+            "icons/lex-star.svg".into(),
         ])
     }
 }

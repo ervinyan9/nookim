@@ -42,4 +42,8 @@ impl NookimMotion {
     pub fn stage_fade_animation() -> Animation {
         Animation::new(Self::NORMAL).with_easing(ease_out_quint())
     }
+
+    pub fn tab_transition_animation() -> Animation {
+        Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint())
+    }
 }

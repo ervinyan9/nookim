@@ -44,6 +44,8 @@ struct CGRect {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
+    static kAXTrustedCheckOptionPrompt: *const c_void;
     fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
     fn AXUIElementSetMessagingTimeout(element: *mut c_void, timeout_in_seconds: f32) -> i32;
     fn AXUIElementCopyAttributeValue(
@@ -103,6 +105,17 @@ unsafe extern "C" {
         c_str: *const c_char,
         encoding: u32,
     ) -> *const c_void;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> *const c_void;
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -259,6 +272,16 @@ impl crate::PlatformParity for MacPlatformHal {
         configure_floating_window(raw_window_id);
     }
 
+    fn configure_edge_drawer_window(
+        raw_window_id: isize,
+        edge: crate::DesktopEdge,
+        width: f32,
+        height: f32,
+        visible: bool,
+    ) {
+        configure_edge_drawer_window(raw_window_id, edge, width, height, visible);
+    }
+
     fn show_and_focus_native_window(raw_window_id: isize, recenter: bool) {
         show_and_focus_native_window(raw_window_id, recenter);
     }
@@ -358,6 +381,9 @@ impl PlatformHal for MacPlatformHal {
     }
 
     fn open_permission_settings(&self, kind: PermissionKind) -> PlatformResult<()> {
+        if kind == PermissionKind::Accessibility {
+            let _ = prompt_accessibility_trust_macos();
+        }
         let uri = match kind {
             PermissionKind::Accessibility => {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
@@ -653,6 +679,34 @@ fn resolve_target_pid_macos(target: &FrontmostWindowSnapshot) -> Option<i32> {
         .map(|p| p as i32)
 }
 
+fn prompt_accessibility_trust_macos() -> bool {
+    // SAFETY: AXIsProcessTrustedWithOptions 使用官方 kAXTrustedCheckOptionPrompt=kCFBooleanTrue 字典触发系统级授权登记与提示框。
+    unsafe {
+        if AXIsProcessTrusted() {
+            return true;
+        }
+        let key = kAXTrustedCheckOptionPrompt;
+        let val = kCFBooleanTrue;
+        if key.is_null() || val.is_null() {
+            return false;
+        }
+        let keys = [key];
+        let vals = [val];
+        let dict = CfGuard(CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            1,
+            (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+            (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
+        ));
+        if dict.0.is_null() {
+            return AXIsProcessTrusted();
+        }
+        AXIsProcessTrustedWithOptions(dict.0) != 0
+    }
+}
+
 fn open_focused_ax_window(target: &FrontmostWindowSnapshot) -> PlatformResult<CfGuard> {
     // SAFETY: AXIsProcessTrusted 为只读权限查询，不弹出系统授权框。
     if !unsafe { AXIsProcessTrusted() } {
@@ -669,17 +723,32 @@ fn open_focused_ax_window(target: &FrontmostWindowSnapshot) -> PlatformResult<Cf
             return Err(PlatformError::System("创建 AX 应用句柄失败".into()));
         }
         let _ = AXUIElementSetMessagingTimeout(app.0 as *mut c_void, AX_TIMEOUT_SECS);
-        let attr = CfGuard(CFStringCreateWithCString(
+        let focused_attr = CfGuard(CFStringCreateWithCString(
             std::ptr::null(),
             c"AXFocusedWindow".as_ptr(),
             CF_STRING_ENCODING_UTF8,
         ));
         let mut win_val: *const c_void = std::ptr::null();
-        let err = AXUIElementCopyAttributeValue(app.0 as *mut c_void, attr.0, &mut win_val);
+        let mut err =
+            AXUIElementCopyAttributeValue(app.0 as *mut c_void, focused_attr.0, &mut win_val);
         if err == AX_ERROR_API_DISABLED {
             return Err(PlatformError::PermissionDenied(
                 "需要辅助功能权限以移动窗口".into(),
             ));
+        }
+        if err != 0 || win_val.is_null() {
+            let main_attr = CfGuard(CFStringCreateWithCString(
+                std::ptr::null(),
+                c"AXMainWindow".as_ptr(),
+                CF_STRING_ENCODING_UTF8,
+            ));
+            win_val = std::ptr::null();
+            err = AXUIElementCopyAttributeValue(app.0 as *mut c_void, main_attr.0, &mut win_val);
+            if err == AX_ERROR_API_DISABLED {
+                return Err(PlatformError::PermissionDenied(
+                    "需要辅助功能权限以移动窗口".into(),
+                ));
+            }
         }
         if err != 0 || win_val.is_null() {
             return Err(PlatformError::System(format!(
@@ -862,10 +931,10 @@ fn start_native_file_drag_macos(raw_window_id: isize, paths: &[PathBuf]) -> Plat
         if event.is_null() {
             return Err(PlatformError::System("当前无有效拖拽鼠标事件".into()));
         }
-        let ns_window = raw_window_id as *mut AnyObject;
-        let view: *mut AnyObject = msg_send![ns_window, contentView];
-        if view.is_null() {
-            return Err(PlatformError::System("无法获取窗口 contentView".into()));
+        let view = raw_window_id as *mut AnyObject;
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        if ns_window.is_null() {
+            return Err(PlatformError::System("无法获取所属 NSWindow".into()));
         }
         let loc_in_win: NSPoint = msg_send![event, locationInWindow];
         let items: *mut AnyObject = msg_send![class!(NSMutableArray), array];
@@ -1761,6 +1830,12 @@ struct MainQueueWindowJob {
 
 enum MainQueueWindowOp {
     Configure,
+    EdgeDrawer {
+        edge: crate::DesktopEdge,
+        width: f64,
+        height: f64,
+        visible: bool,
+    },
     ShowAndFocus { recenter: bool },
     ResizeTopAnchored { width: f64, height: f64 },
     PositionExactPhysical {
@@ -1795,7 +1870,7 @@ fn schedule_on_main_window(raw_ns_view: isize, op: MainQueueWindowOp) {
 
 extern "C" fn run_main_window_job(ctx: *mut c_void) {
     use objc2::runtime::{AnyObject, Bool};
-    use objc2::{class, msg_send};
+    use objc2::{class, msg_send, sel};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     let _pool = AutoreleasePool::new();
@@ -1812,9 +1887,97 @@ extern "C" fn run_main_window_job(ctx: *mut c_void) {
         if !ns_window.is_null() {
             match job.op {
                 MainQueueWindowOp::Configure => {
+                    let _: () = msg_send![ns_window, setAnimationBehavior: 2isize];
+                    let responds_hides: Bool =
+                        msg_send![ns_window, respondsToSelector: sel!(setHidesOnDeactivate:)];
+                    if responds_hides == Bool::YES {
+                        let _: () = msg_send![ns_window, setHidesOnDeactivate: Bool::NO];
+                    }
+                    let _: () = msg_send![ns_window, setOpaque: Bool::YES];
+                    let bg: *mut AnyObject = msg_send![
+                        class!(NSColor),
+                        colorWithSRGBRed: 0.129f64,
+                        green: 0.145f64,
+                        blue: 0.169f64,
+                        alpha: 1.0f64
+                    ];
+                    let _: () = msg_send![ns_window, setBackgroundColor: bg];
                     let _: () = msg_send![ns_window, setAlphaValue: 1.0f64];
                     let _: () = msg_send![ns_window, setHasShadow: Bool::YES];
                     let _: () = msg_send![ns_window, invalidateShadow];
+                }
+                MainQueueWindowOp::EdgeDrawer {
+                    edge,
+                    width,
+                    height,
+                    visible,
+                } => {
+                    if !visible {
+                        let _: () =
+                            msg_send![ns_window, orderOut: std::ptr::null_mut::<AnyObject>()];
+                    } else {
+                        let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
+                        let primary_screen: *mut AnyObject = if !screens.is_null() {
+                            let count: usize = msg_send![screens, count];
+                            if count > 0 {
+                                msg_send![screens, objectAtIndex: 0usize]
+                            } else {
+                                msg_send![class!(NSScreen), mainScreen]
+                            }
+                        } else {
+                            msg_send![class!(NSScreen), mainScreen]
+                        };
+                        let vis: NSRect = if primary_screen.is_null() {
+                            msg_send![ns_window, frame]
+                        } else {
+                            msg_send![primary_screen, visibleFrame]
+                        };
+                        let w = width.round().max(4.0);
+                        let h = height.round().max(32.0).min((vis.size.height - 16.0).max(64.0));
+                        let (ox, oy) = crate::compute_edge_drawer_origin(
+                            vis.origin.x,
+                            vis.origin.y,
+                            vis.size.width,
+                            vis.size.height,
+                            w,
+                            h,
+                            edge,
+                        );
+                        // NonactivatingPanel (1 << 7) + Borderless：点击把手或拖入文件时不抢占当前应用焦点
+                        let _: () = msg_send![ns_window, setStyleMask: 128usize];
+                        let _: () = msg_send![ns_window, setAnimationBehavior: 2isize];
+                        let _: () = msg_send![ns_window, setLevel: 5isize];
+                        // CanJoinAllSpaces (1) | Stationary (16) | FullScreenAuxiliary (256)
+                        let _: () = msg_send![ns_window, setCollectionBehavior: (1usize | 16usize | 256usize)];
+                        let responds_hides: Bool =
+                            msg_send![ns_window, respondsToSelector: sel!(setHidesOnDeactivate:)];
+                        if responds_hides == Bool::YES {
+                            let _: () = msg_send![ns_window, setHidesOnDeactivate: Bool::NO];
+                        }
+                        let responds_key: Bool = msg_send![
+                            ns_window,
+                            respondsToSelector: sel!(setBecomesKeyOnlyIfNeeded:)
+                        ];
+                        if responds_key == Bool::YES {
+                            let _: () = msg_send![ns_window, setBecomesKeyOnlyIfNeeded: Bool::YES];
+                        }
+                        let _: () = msg_send![ns_window, setMovable: Bool::NO];
+                        let _: () = msg_send![ns_window, setOpaque: Bool::NO];
+                        let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
+                        let _: () = msg_send![ns_window, setBackgroundColor: clear];
+                        let has_shadow = if w <= 10.0 { Bool::NO } else { Bool::YES };
+                        let _: () = msg_send![ns_window, setHasShadow: has_shadow];
+                        let _: () = msg_send![ns_window, setAlphaValue: 1.0f64];
+
+                        let frame = NSRect::new(NSPoint::new(ox, oy), NSSize::new(w, h));
+                        let _: () = msg_send![ns_window, setFrame: frame, display: Bool::NO];
+                        let view_bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h));
+                        let _: () = msg_send![view_ptr, setFrame: view_bounds];
+                        let _: () =
+                            msg_send![ns_window, orderFront: std::ptr::null_mut::<AnyObject>()];
+                        force_gpui_layer_redraw(view_ptr);
+                        let _: () = msg_send![ns_window, invalidateShadow];
+                    }
                 }
                 MainQueueWindowOp::ShowAndFocus { recenter } => {
                     let _ = snapshot_frontmost_macos();
@@ -1840,6 +2003,13 @@ extern "C" fn run_main_window_job(ctx: *mut c_void) {
                                 msg_send![ns_window, setFrame: next_frame, display: Bool::YES];
                         }
                     }
+                    let _: () = msg_send![ns_window, setAnimationBehavior: 2isize];
+                    let responds_hides: Bool =
+                        msg_send![ns_window, respondsToSelector: sel!(setHidesOnDeactivate:)];
+                    if responds_hides == Bool::YES {
+                        let _: () = msg_send![ns_window, setHidesOnDeactivate: Bool::NO];
+                    }
+                    let _: () = msg_send![ns_window, setOpaque: Bool::YES];
                     activate_current_app();
                     let _: () = msg_send![ns_window, setAlphaValue: 1.0f64];
                     let _: () =
@@ -2226,6 +2396,24 @@ unsafe fn find_screen_at_point(pt: objc2_foundation::NSPoint) -> *mut objc2::run
 
 pub fn configure_floating_window(raw_ns_view: isize) {
     schedule_on_main_window(raw_ns_view, MainQueueWindowOp::Configure);
+}
+
+pub fn configure_edge_drawer_window(
+    raw_ns_view: isize,
+    edge: crate::DesktopEdge,
+    width: f32,
+    height: f32,
+    visible: bool,
+) {
+    schedule_on_main_window(
+        raw_ns_view,
+        MainQueueWindowOp::EdgeDrawer {
+            edge,
+            width: width as f64,
+            height: height as f64,
+            visible,
+        },
+    );
 }
 
 pub fn set_native_window_opacity(raw_ns_view: isize, alpha: f32) {

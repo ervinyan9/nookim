@@ -1,0 +1,16 @@
+[package]
+name = "mod-lexicon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+nookim-kernel.workspace = true
+nookim-platform.workspace = true
+nookim-sdk.workspace = true
+pinyin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysproxy.workspace = true
+ureq.workspace = true

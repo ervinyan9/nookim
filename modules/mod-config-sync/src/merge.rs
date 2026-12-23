@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use nookim_kernel::{
-    CONFIG_SCHEMA_VERSION, ConfigExportBundle, ConfigService, LogicalWorkspace, PlatformConfig,
-    Quicklink, SharedConfig,
+    CONFIG_SCHEMA_VERSION, ConfigExportBundle, ConfigService, LexiconPreset, LogicalWorkspace,
+    PlatformConfig, Quicklink, SharedConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -124,8 +124,34 @@ pub fn compute_bundle_diff(
     let mut scalar_changes = Vec::new();
     let ls = &local.shared;
     let rs = &incoming.shared;
+    fn display_or_default(s: &str) -> &str {
+        let trimmed = s.trim();
+        if trimmed.is_empty() { "默认" } else { trimmed }
+    }
+    if ls.appearance_mode != rs.appearance_mode {
+        scalar_changes.push(format!(
+            "外观模式: {} → {}",
+            ls.appearance_mode, rs.appearance_mode
+        ));
+    }
+    if ls.dark_theme != rs.dark_theme {
+        scalar_changes.push(format!("深色主题: {} → {}", ls.dark_theme, rs.dark_theme));
+    }
+    if ls.light_theme != rs.light_theme {
+        scalar_changes.push(format!("浅色主题: {} → {}", ls.light_theme, rs.light_theme));
+    }
     if ls.theme != rs.theme {
         scalar_changes.push(format!("主题: {} → {}", ls.theme, rs.theme));
+    }
+    if ls.icon_pack != rs.icon_pack {
+        scalar_changes.push(format!(
+            "图标包: {} → {}",
+            ls.icon_pack.as_deref().unwrap_or("默认"),
+            rs.icon_pack.as_deref().unwrap_or("默认")
+        ));
+    }
+    if ls.advanced != rs.advanced {
+        scalar_changes.push("高级界面参数已变更".into());
     }
     if ls.blur_to_hide != rs.blur_to_hide {
         scalar_changes.push(format!(
@@ -192,6 +218,41 @@ pub fn compute_bundle_diff(
             "同系统同步平台配置: {} → {}",
             ls.sync_include_platform_same_os, rs.sync_include_platform_same_os
         ));
+    }
+    if ls.lexicon_familiar_domains != rs.lexicon_familiar_domains {
+        scalar_changes.push("术语簿熟区画像已变更".into());
+    }
+    if ls.lexicon_provider != rs.lexicon_provider {
+        scalar_changes.push(format!(
+            "术语簿供应商: {} → {}",
+            ls.lexicon_provider, rs.lexicon_provider
+        ));
+    }
+    if ls.lexicon_base_url != rs.lexicon_base_url {
+        scalar_changes.push(format!(
+            "术语簿接口地址: {} → {}",
+            display_or_default(&ls.lexicon_base_url),
+            display_or_default(&rs.lexicon_base_url)
+        ));
+    }
+    if ls.lexicon_model != rs.lexicon_model {
+        scalar_changes.push(format!(
+            "术语簿模型: {} → {}",
+            display_or_default(&ls.lexicon_model),
+            display_or_default(&rs.lexicon_model)
+        ));
+    }
+    if ls.lexicon_provider_models != rs.lexicon_provider_models {
+        scalar_changes.push("术语簿各供应商模型配置已变更".into());
+    }
+    if ls.lexicon_default_preset != rs.lexicon_default_preset {
+        scalar_changes.push(format!(
+            "术语簿默认范式: {} → {}",
+            ls.lexicon_default_preset, rs.lexicon_default_preset
+        ));
+    }
+    if ls.lexicon_presets != rs.lexicon_presets {
+        scalar_changes.push("术语簿范式预设列表已变更".into());
     }
 
     let mut missing_local_workspaces = Vec::new();
@@ -286,11 +347,53 @@ pub fn merge_shared_lww(
         }
     }
 
+    let remote_preset_map: HashMap<&str, &LexiconPreset> = remote
+        .lexicon_presets
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+    let mut seen_presets = HashSet::new();
+    let mut lexicon_presets =
+        Vec::with_capacity(local.lexicon_presets.len() + remote.lexicon_presets.len());
+    for p in &local.lexicon_presets {
+        seen_presets.insert(p.id.as_str());
+        if let Some(rp) = remote_preset_map.get(p.id.as_str())
+            && remote_wins
+        {
+            lexicon_presets.push((*rp).clone());
+        } else {
+            lexicon_presets.push(p.clone());
+        }
+    }
+    for rp in &remote.lexicon_presets {
+        if seen_presets.insert(rp.id.as_str()) {
+            lexicon_presets.push(rp.clone());
+        }
+    }
+
+    let mut lexicon_provider_models = local.lexicon_provider_models.clone();
+    for (provider_key, remote_cfg) in &remote.lexicon_provider_models {
+        match lexicon_provider_models.get(provider_key) {
+            None => {
+                lexicon_provider_models.insert(provider_key.clone(), remote_cfg.clone());
+            }
+            Some(_) if remote_wins => {
+                lexicon_provider_models.insert(provider_key.clone(), remote_cfg.clone());
+            }
+            Some(_) => {}
+        }
+    }
+
     let winner = if remote_wins { remote } else { local };
 
     SharedConfig {
+        schema_uri: winner.schema_uri.clone(),
         schema_version: local.schema_version.max(remote.schema_version),
+        appearance_mode: winner.appearance_mode.clone(),
+        dark_theme: winner.dark_theme.clone(),
+        light_theme: winner.light_theme.clone(),
         theme: winner.theme.clone(),
+        icon_pack: winner.icon_pack.clone(),
         blur_to_hide: winner.blur_to_hide,
         clipboard_smart_suggest: winner.clipboard_smart_suggest,
         clipboard_excluded_apps: winner.clipboard_excluded_apps.clone(),
@@ -303,6 +406,14 @@ pub fn merge_shared_lww(
         link_allowed_tunnel_ports: winner.link_allowed_tunnel_ports.clone(),
         sync_auto_enabled: winner.sync_auto_enabled,
         sync_include_platform_same_os: winner.sync_include_platform_same_os,
+        lexicon_familiar_domains: winner.lexicon_familiar_domains.clone(),
+        lexicon_provider: winner.lexicon_provider.clone(),
+        lexicon_base_url: winner.lexicon_base_url.clone(),
+        lexicon_model: winner.lexicon_model.clone(),
+        lexicon_provider_models,
+        lexicon_default_preset: winner.lexicon_default_preset.clone(),
+        lexicon_presets,
+        advanced: winner.advanced.clone(),
         workspaces,
         quicklinks,
         favorites,
@@ -355,4 +466,218 @@ pub fn merge_bundle(
         remote_ts,
         remote_dev,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static MERGE_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = MERGE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "nookim-merge-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn diff_and_lww_cover_appearance_advanced_and_lexicon_provider_fields() {
+        let base = temp_dir("lexicon-diff");
+        let local_dir = base.join("local");
+        let remote_dir = base.join("remote");
+
+        let local_cfg = ConfigService::load_or_create(&local_dir, "macos").unwrap();
+        let mut remote_cfg = ConfigService::load_or_create(&remote_dir, "macos").unwrap();
+        remote_cfg.shared.appearance_mode = "light".into();
+        remote_cfg.shared.dark_theme = "midnight_ink".into();
+        remote_cfg.shared.light_theme = "warm_paper".into();
+        remote_cfg.shared.icon_pack = Some("mono_outline".into());
+        remote_cfg.shared.advanced.window_width_px = 760;
+        remote_cfg.shared.lexicon_provider = "deepseek".into();
+        remote_cfg.shared.lexicon_base_url = "https://proxy.example.com/v1".into();
+        remote_cfg.shared.lexicon_model = "deepseek-reasoner".into();
+        remote_cfg.shared.lexicon_default_preset = "preset.ui".into();
+
+        let bundle = remote_cfg.export_bundle();
+        let diff = compute_bundle_diff(&local_cfg, &bundle, false);
+        let joined = diff.scalar_changes.join("\n");
+        assert!(joined.contains("外观模式: system → light"));
+        assert!(joined.contains("深色主题: smoked_titanium → midnight_ink"));
+        assert!(joined.contains("浅色主题: anodized_silver → warm_paper"));
+        assert!(joined.contains("图标包: 默认 → mono_outline"));
+        assert!(joined.contains("高级界面参数已变更"));
+        assert!(joined.contains("术语簿供应商: gemini → deepseek"));
+        assert!(joined.contains("术语簿接口地址: 默认 → https://proxy.example.com/v1"));
+        assert!(joined.contains("术语簿模型: 默认 → deepseek-reasoner"));
+        assert!(joined.contains("术语簿默认范式: preset.business → preset.ui"));
+
+        let merged_remote_wins = merge_shared_lww(
+            &local_cfg.shared,
+            10,
+            "dev-a",
+            &remote_cfg.shared,
+            20,
+            "dev-b",
+        );
+        assert_eq!(merged_remote_wins.appearance_mode, "light");
+        assert_eq!(merged_remote_wins.dark_theme, "midnight_ink");
+        assert_eq!(merged_remote_wins.light_theme, "warm_paper");
+        assert_eq!(
+            merged_remote_wins.icon_pack.as_deref(),
+            Some("mono_outline")
+        );
+        assert_eq!(merged_remote_wins.advanced.window_width_px, 760);
+        assert_eq!(merged_remote_wins.lexicon_provider, "deepseek");
+        assert_eq!(
+            merged_remote_wins.lexicon_base_url,
+            "https://proxy.example.com/v1"
+        );
+        assert_eq!(merged_remote_wins.lexicon_model, "deepseek-reasoner");
+        assert_eq!(merged_remote_wins.lexicon_default_preset, "preset.ui");
+
+        let merged_local_wins = merge_shared_lww(
+            &local_cfg.shared,
+            30,
+            "dev-a",
+            &remote_cfg.shared,
+            20,
+            "dev-b",
+        );
+        assert_eq!(merged_local_wins.lexicon_provider, "gemini");
+        assert_eq!(merged_local_wins.lexicon_base_url, "");
+        assert_eq!(merged_local_wins.lexicon_model, "");
+        assert_eq!(merged_local_wins.lexicon_default_preset, "preset.business");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diff_and_lww_merge_lexicon_provider_models_per_provider() {
+        use nookim_kernel::LexiconProviderModelsConfig;
+
+        let base = temp_dir("lexicon-provider-models");
+        let local_dir = base.join("local");
+        let remote_dir = base.join("remote");
+
+        let mut local_cfg = ConfigService::load_or_create(&local_dir, "macos").unwrap();
+        let mut remote_cfg = ConfigService::load_or_create(&remote_dir, "macos").unwrap();
+
+        local_cfg.shared.lexicon_provider_models.insert(
+            "gemini".into(),
+            LexiconProviderModelsConfig {
+                default_model: "gemini-4-hydrogen".into(),
+                enabled_models: vec!["gemini-4-hydrogen".into()],
+                catalog_models: vec!["gemini-4-hydrogen".into(), "gemini-4-neon".into()],
+            },
+        );
+        local_cfg.shared.lexicon_provider_models.insert(
+            "deepseek".into(),
+            LexiconProviderModelsConfig {
+                default_model: "deepseek-chat".into(),
+                enabled_models: vec!["deepseek-chat".into()],
+                catalog_models: vec!["deepseek-chat".into(), "deepseek-reasoner".into()],
+            },
+        );
+
+        remote_cfg.shared.lexicon_provider_models.insert(
+            "gemini".into(),
+            LexiconProviderModelsConfig {
+                default_model: "gemini-4-argon".into(),
+                enabled_models: vec!["gemini-4-argon".into(), "gemini-3.8-flash".into()],
+                catalog_models: vec!["gemini-4-argon".into(), "gemini-3.8-flash".into()],
+            },
+        );
+        remote_cfg.shared.lexicon_provider_models.insert(
+            "custom".into(),
+            LexiconProviderModelsConfig {
+                default_model: "qwen-max".into(),
+                enabled_models: vec!["qwen-max".into()],
+                catalog_models: vec!["qwen-max".into()],
+            },
+        );
+
+        let bundle = remote_cfg.export_bundle();
+        let diff = compute_bundle_diff(&local_cfg, &bundle, false);
+        assert!(
+            diff.scalar_changes
+                .iter()
+                .any(|c| c.contains("术语簿各供应商模型配置已变更"))
+        );
+
+        let merged_remote_wins = merge_shared_lww(
+            &local_cfg.shared,
+            10,
+            "dev-a",
+            &remote_cfg.shared,
+            20,
+            "dev-b",
+        );
+        assert_eq!(
+            merged_remote_wins
+                .lexicon_provider_models
+                .get("gemini")
+                .unwrap()
+                .default_model,
+            "gemini-4-argon"
+        );
+        assert_eq!(
+            merged_remote_wins
+                .lexicon_provider_models
+                .get("deepseek")
+                .unwrap()
+                .default_model,
+            "deepseek-chat"
+        );
+        assert_eq!(
+            merged_remote_wins
+                .lexicon_provider_models
+                .get("custom")
+                .unwrap()
+                .default_model,
+            "qwen-max"
+        );
+
+        let merged_local_wins = merge_shared_lww(
+            &local_cfg.shared,
+            30,
+            "dev-a",
+            &remote_cfg.shared,
+            20,
+            "dev-b",
+        );
+        assert_eq!(
+            merged_local_wins
+                .lexicon_provider_models
+                .get("gemini")
+                .unwrap()
+                .default_model,
+            "gemini-4-hydrogen"
+        );
+        assert_eq!(
+            merged_local_wins
+                .lexicon_provider_models
+                .get("deepseek")
+                .unwrap()
+                .default_model,
+            "deepseek-chat"
+        );
+        assert_eq!(
+            merged_local_wins
+                .lexicon_provider_models
+                .get("custom")
+                .unwrap()
+                .default_model,
+            "qwen-max"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

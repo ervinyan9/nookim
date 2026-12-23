@@ -8,12 +8,15 @@ pub mod supervisor;
 pub mod sync_io;
 
 pub use action_registry::{
-    ACTION_APP_QUIT, ACTION_CLIPBOARD_OPEN, ACTION_LAUNCHER_TOGGLE, ACTION_SCREENSHOT_CAPTURE,
-    ACTION_SETTINGS_OPEN, ACTION_THEME_TOGGLE, ActionRegistry,
+    ACTION_APP_QUIT, ACTION_CLIPBOARD_OPEN, ACTION_LAUNCHER_TOGGLE, ACTION_LEXICON_OPEN,
+    ACTION_SCREENSHOT_CAPTURE, ACTION_SETTINGS_OPEN, ACTION_THEME_TOGGLE, ActionRegistry,
 };
 pub use config::{
-    CONFIG_SCHEMA_VERSION, ConfigError, ConfigExportBundle, ConfigResult, ConfigService,
-    DeviceConfig, ImportReport, LogicalWorkspace, PlatformConfig, Quicklink, SharedConfig,
+    AdvancedUiConfig, CONFIG_SCHEMA_VERSION, ConfigError, ConfigExportBundle, ConfigResult,
+    ConfigService, DeviceConfig, ImportReport, LexiconPreset, LexiconProviderModelsConfig,
+    LogicalWorkspace, PlatformConfig, Quicklink, SHARED_CONFIG_SCHEMA_JSON, SharedConfig,
+    THEME_SCHEMA_JSON, default_lexicon_default_preset, default_lexicon_familiar_domains,
+    default_lexicon_presets, default_lexicon_provider,
 };
 pub use guardrails::{MAX_CLIPBOARD_SAMPLE_BYTES, build_clipboard_sample, looks_like_secret};
 pub use hotkey_registry::{HotkeyEntry, HotkeyRegistry};
@@ -337,5 +340,100 @@ mod tests {
         assert_eq!(mac_cfg.shared.workspaces.len(), 1);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shared_config_lexicon_provider_migration_and_schema_are_valid() {
+        let schema: serde_json::Value =
+            serde_json::from_str(SHARED_CONFIG_SCHEMA_JSON).expect("valid shared config schema");
+        let props = schema["properties"].as_object().expect("schema properties");
+        assert!(props.contains_key("lexicon_provider"));
+        assert!(props.contains_key("lexicon_base_url"));
+        assert!(props.contains_key("lexicon_model"));
+        assert!(props.contains_key("lexicon_provider_models"));
+        assert!(!props.contains_key("lexicon_gemini_model"));
+
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "blur_to_hide": true,
+            "lexicon_gemini_model": "  gemini-3.8-flash  ",
+            "workspaces": [],
+            "quicklinks": [],
+            "favorites": []
+        })
+        .to_string();
+        let mut cfg: SharedConfig = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(cfg.lexicon_model, "  gemini-3.8-flash  ");
+        cfg.normalize_appearance();
+        assert_eq!(cfg.lexicon_provider, "gemini");
+        assert_eq!(cfg.lexicon_model, "gemini-3.8-flash");
+        let migrated = cfg
+            .lexicon_provider_models
+            .get("gemini")
+            .expect("migrated gemini provider models");
+        assert_eq!(migrated.default_model, "gemini-3.8-flash");
+        assert_eq!(migrated.catalog_models, vec!["gemini-3.8-flash"]);
+        assert_eq!(migrated.enabled_models, vec!["gemini-3.8-flash"]);
+
+        for modern_model in [
+            "gemini-3.5-flash-lite",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+        ] {
+            cfg.lexicon_provider = "  GEMINI ".into();
+            cfg.lexicon_model = modern_model.into();
+            cfg.lexicon_provider_models.clear();
+            cfg.normalize_appearance();
+            assert_eq!(cfg.lexicon_provider, "gemini");
+            assert_eq!(cfg.lexicon_model, modern_model);
+            let entry = cfg.lexicon_provider_models.get("gemini").unwrap();
+            assert_eq!(entry.default_model, modern_model);
+            assert_eq!(entry.catalog_models, vec![modern_model]);
+            assert_eq!(entry.enabled_models, vec![modern_model]);
+        }
+
+        cfg.lexicon_provider = "unknown-vendor".into();
+        cfg.lexicon_model = "gemini-4-argon".into();
+        cfg.lexicon_provider_models.clear();
+        cfg.lexicon_provider_models.insert(
+            "  GEMINI ".into(),
+            LexiconProviderModelsConfig {
+                default_model: "  gemini-4-hydrogen ".into(),
+                enabled_models: vec![
+                    " gemini-4-hydrogen ".into(),
+                    "".into(),
+                    "gemini-4-neon".into(),
+                    "gemini-4-hydrogen".into(),
+                ],
+                catalog_models: vec![
+                    "gemini-4-hydrogen".into(),
+                    " ".into(),
+                    "gemini-4-neon".into(),
+                    "gemini-4-neon".into(),
+                ],
+            },
+        );
+        cfg.normalize_appearance();
+        assert_eq!(cfg.lexicon_provider, "gemini");
+        let existing = cfg.lexicon_provider_models.get("gemini").unwrap();
+        assert_eq!(existing.default_model, "gemini-4-hydrogen");
+        assert_eq!(
+            existing.enabled_models,
+            vec!["gemini-4-hydrogen", "gemini-4-neon"]
+        );
+        assert_eq!(
+            existing.catalog_models,
+            vec!["gemini-4-hydrogen", "gemini-4-neon"]
+        );
+
+        cfg.lexicon_provider = "DeepSeek".into();
+        cfg.lexicon_model = "deepseek-reasoner".into();
+        cfg.normalize_appearance();
+        assert_eq!(cfg.lexicon_provider, "deepseek");
+        assert_eq!(cfg.lexicon_model, "deepseek-reasoner");
+        let ds = cfg.lexicon_provider_models.get("deepseek").unwrap();
+        assert_eq!(ds.default_model, "deepseek-reasoner");
+        assert_eq!(ds.catalog_models, vec!["deepseek-reasoner"]);
+        assert_eq!(ds.enabled_models, vec!["deepseek-reasoner"]);
     }
 }

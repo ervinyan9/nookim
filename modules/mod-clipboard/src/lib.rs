@@ -130,6 +130,19 @@ impl ClipboardHandle {
         }
     }
 
+    pub fn fresh_record(&self) -> Option<ClipboardRecord> {
+        let st = self.state.read().ok()?;
+        if !st.smart_suggest_enabled {
+            return None;
+        }
+        let fresh = st.fresh.as_ref()?;
+        if fresh.captured_at.elapsed() < SMART_SUGGEST_WINDOW {
+            Some(fresh.record.clone())
+        } else {
+            None
+        }
+    }
+
     pub fn fresh_suggestion_hit(&self) -> Option<QueryHit> {
         let st = self.state.read().ok()?;
         if !st.smart_suggest_enabled {
@@ -1052,5 +1065,35 @@ mod tests {
         assert_eq!(recs_after[0].source_app, "桌角截屏");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_record_respects_smart_suggest_flag_and_window() {
+        let (_module, handle) = ClipboardModule::new(true, Vec::new());
+        {
+            let mut st = handle.state.write().unwrap();
+            st.store = Some(Arc::new(ClipboardStore::open_in_memory().unwrap()));
+        }
+
+        assert!(handle.fresh_record().is_none());
+
+        handle.ingest_external_text(r#"{"ok":1}"#, "Code.exe");
+        let rec = handle.fresh_record().expect("expected fresh record");
+        assert_eq!(rec.content, r#"{"ok":1}"#);
+        assert_eq!(rec.kind, ClipboardKind::Json);
+
+        handle.set_smart_suggest_enabled(false);
+        assert!(handle.fresh_record().is_none());
+
+        handle.set_smart_suggest_enabled(true);
+        assert_eq!(
+            handle.fresh_record().map(|r| r.content),
+            Some(r#"{"ok":1}"#.to_string())
+        );
+
+        if let Some(expired) = Instant::now().checked_sub(SMART_SUGGEST_WINDOW) {
+            handle.state.write().unwrap().fresh.as_mut().unwrap().captured_at = expired;
+            assert!(handle.fresh_record().is_none());
+        }
     }
 }

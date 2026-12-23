@@ -1,12 +1,17 @@
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, svg,
+    Animation, AnimationExt, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, bounce, div, ease_in_out,
+    prelude::FluentBuilder, px, rgba, svg,
 };
+use mod_clipboard::smart::ClipboardKind;
 use mod_model_hub::{AssetStatus, ModelAssetId};
-use mod_ocr_translate::{TargetLang, TranslateWorkerStatus};
+use mod_ocr_translate::TargetLang;
 
+use crate::theme::ThemeMode;
+use crate::toast::ToastKind;
 use crate::window::NookimWindow;
 
 pub struct ShellImageRequest {
@@ -44,6 +49,8 @@ pub(crate) struct OcrTranslateViewState {
     pub(crate) last_error: Option<String>,
     pub(crate) last_elapsed_ms: Option<u64>,
     pub(crate) last_image_png: Option<Arc<Vec<u8>>>,
+    pub(crate) copy_feedback: Option<(bool, u64)>,
+    pub(crate) copy_seq: u64,
 }
 
 impl Default for OcrTranslateViewState {
@@ -56,11 +63,50 @@ impl Default for OcrTranslateViewState {
             last_error: None,
             last_elapsed_ms: None,
             last_image_png: None,
+            copy_feedback: None,
+            copy_seq: 0,
         }
     }
 }
 
+fn compact_lang_label(lang: TargetLang) -> &'static str {
+    match lang {
+        TargetLang::Auto => "自动",
+        TargetLang::ZhCn => "中文",
+        TargetLang::En => "EN",
+        TargetLang::Ja => "日本語",
+    }
+}
+
+fn compact_model_name(id: ModelAssetId) -> &'static str {
+    match id {
+        ModelAssetId::PpOcrV5Mobile => "PP-OCRv5",
+        ModelAssetId::HyMt3Q4Km => "Hy-MT3",
+        ModelAssetId::HyMt2Light2Bit => "Hy-MT2",
+    }
+}
+
 impl NookimWindow {
+    pub(crate) fn mark_ocr_copied(&mut self, is_source: bool, cx: &mut Context<Self>) {
+        self.ocr_state.copy_seq = self.ocr_state.copy_seq.wrapping_add(1);
+        let seq = self.ocr_state.copy_seq;
+        self.ocr_state.copy_feedback = Some((is_source, seq));
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.ocr_state.copy_feedback == Some((is_source, seq)) {
+                    this.ocr_state.copy_feedback = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn run_ocr_on_png(
         &mut self,
         png_bytes: Vec<u8>,
@@ -71,11 +117,7 @@ impl NookimWindow {
         self.ocr_state.last_image_png = Some(shared.clone());
         self.ocr_state.busy = true;
         self.ocr_state.last_error = None;
-        self.status_hint = Some(if auto_translate {
-            "正在本地识别文字并翻译…".into()
-        } else {
-            "正在本地识别文字…".into()
-        });
+        self.status_hint = None;
         cx.notify();
 
         let handle = self.runtime.ocr_translate.clone();
@@ -103,11 +145,10 @@ impl NookimWindow {
                             this.ocr_state.translated_text = translated;
                         }
                         this.ocr_state.last_error = None;
-                        this.status_hint = Some(format!("识别完成 · {} ms", ocr.elapsed_ms));
                     }
                     Err(err) => {
                         this.ocr_state.last_error = Some(err.clone());
-                        this.status_hint = Some(err);
+                        this.show_toast(ToastKind::Warn, err);
                     }
                 }
                 cx.notify();
@@ -116,18 +157,15 @@ impl NookimWindow {
         .detach();
     }
 
-    pub(crate) fn run_translate_text(
-        &mut self,
-        text: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn run_translate_text(&mut self, text: String, cx: &mut Context<Self>) {
         if text.trim().is_empty() {
             return;
         }
         self.ocr_state.source_text = text.clone();
+        self.ocr_state.last_image_png = None;
         self.ocr_state.busy = true;
         self.ocr_state.last_error = None;
-        self.status_hint = Some("正在本地翻译…".into());
+        self.status_hint = None;
         cx.notify();
 
         let handle = self.runtime.ocr_translate.clone();
@@ -143,11 +181,10 @@ impl NookimWindow {
                     Ok(translated) => {
                         this.ocr_state.translated_text = translated;
                         this.ocr_state.last_error = None;
-                        this.status_hint = Some("本地翻译完成".into());
                     }
                     Err(err) => {
                         this.ocr_state.last_error = Some(err.clone());
-                        this.status_hint = Some(err);
+                        this.show_toast(ToastKind::Warn, err);
                     }
                 }
                 cx.notify();
@@ -158,36 +195,51 @@ impl NookimWindow {
 
     pub(crate) fn render_ocr_translate_stage(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let is_light = matches!(t.mode, ThemeMode::AnodizedSilver);
+        let active_pill_bg = if is_light { t.elevated_bg } else { t.keycap_bg };
+        let hover_btn_bg = if is_light { t.window_bg } else { t.selected_bg };
+
         let hub = self.runtime.model_hub.clone();
         let ocr_status = hub.asset_status(ModelAssetId::PpOcrV5Mobile);
         let tr_tier = self.runtime.ocr_translate.translate_tier();
         let tr_status = hub.asset_status(tr_tier);
-        let worker_status = self.runtime.ocr_translate.worker_status();
-        let worker_label = match worker_status {
-            TranslateWorkerStatus::Stopped => "翻译引擎待命（按需启动，空闲自动回收）".to_string(),
-            TranslateWorkerStatus::Starting => "正在拉起本地翻译引擎…".to_string(),
-            TranslateWorkerStatus::Ready { port, backend } => {
-                format!("引擎就绪 · {backend} (:{port})")
-            }
-            TranslateWorkerStatus::MissingModel => "缺少翻译模型（点击下方一键下载）".to_string(),
-            TranslateWorkerStatus::MissingRuntime => "未检测到 llama-server 运行时".to_string(),
-            TranslateWorkerStatus::Error(e) => format!("引擎提示：{e}"),
-        };
 
-        let lang_bar = div()
-            .px(px(12.0))
-            .py(px(7.0))
-            .border_b_1()
-            .border_color(t.hairline)
+        let show_ocr_chip = !matches!(ocr_status, AssetStatus::Ready)
+            && (self.ocr_state.last_image_png.is_some()
+                || matches!(
+                    ocr_status,
+                    AssetStatus::Downloading(_) | AssetStatus::Verifying | AssetStatus::Failed(_)
+                ));
+        let show_tr_chip = !matches!(tr_status, AssetStatus::Ready);
+
+        let has_src = !self.ocr_state.source_text.trim().is_empty();
+        let has_dst = !self.ocr_state.translated_text.trim().is_empty();
+        let has_any = has_src || has_dst || self.ocr_state.last_image_png.is_some();
+        let can_swap = has_dst && !self.ocr_state.busy;
+        let can_refresh = (has_src || self.ocr_state.last_image_png.is_some()) && !self.ocr_state.busy;
+        let screenshot_enabled = self.is_module_active("builtin.screenshot");
+        let busy = self.ocr_state.busy;
+
+        let lang_segmented = div()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(8.0))
+            .gap(px(7.0))
+            .child(
+                svg()
+                    .path("icons/translate.svg")
+                    .size(px(14.5))
+                    .text_color(t.text_muted),
+            )
             .child(
                 div()
+                    .p(px(2.5))
+                    .rounded(px(7.0))
+                    .bg(t.window_bg)
+                    .border_1()
+                    .border_color(t.hairline)
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
                     .children(
                         [
                             TargetLang::Auto,
@@ -201,20 +253,23 @@ impl NookimWindow {
                             let active = self.ocr_state.target_lang == lang;
                             div()
                                 .id(("ocr-lang", i))
-                                .px(px(7.5))
-                                .py(px(3.0))
+                                .h(px(23.0))
+                                .px(px(8.5))
                                 .rounded(px(5.0))
                                 .bg(if active {
-                                    t.selected_bg
+                                    active_pill_bg
                                 } else {
-                                    t.keycap_bg
+                                    rgba(0x00000000)
                                 })
                                 .border_1()
                                 .border_color(if active {
-                                    t.selected_border
-                                } else {
                                     t.keycap_border
+                                } else {
+                                    rgba(0x00000000)
                                 })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
                                 .text_size(px(11.0))
                                 .text_color(if active {
                                     t.text_primary
@@ -231,51 +286,135 @@ impl NookimWindow {
                                         cx.notify();
                                     }
                                 }))
-                                .child(lang.label())
+                                .when(lang == TargetLang::Auto, |el| {
+                                    el.child(
+                                        svg()
+                                            .path("icons/sparkles.svg")
+                                            .size(px(10.5))
+                                            .text_color(if active {
+                                                t.accent_metallic
+                                            } else {
+                                                t.text_muted
+                                            }),
+                                    )
+                                })
+                                .child(compact_lang_label(lang))
                         }),
+                    ),
+            );
+
+        let icon_toolbar = div()
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .when(screenshot_enabled, |bar| {
+                bar.child(
+                    div()
+                        .id("ocr-btn-scan")
+                        .w(px(27.0))
+                        .h(px(27.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_btn_bg))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.trigger_screenshot_capture(window, cx);
+                        }))
+                        .child(
+                            svg()
+                                .path("icons/scan-text.svg")
+                                .size(px(14.5))
+                                .text_color(t.text_muted),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("ocr-load-clip")
+                    .w(px(27.0))
+                    .h(px(27.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_btn_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Ok(Some(text)) = this.runtime.platform.read_clipboard_text()
+                            && !text.trim().is_empty()
+                        {
+                            this.run_translate_text(text, cx);
+                            return;
+                        }
+                        if let Some(rec) = this.runtime.clipboard.fresh_record()
+                            && rec.kind == ClipboardKind::Image
+                            && let Some(path) = rec.image_path
+                            && let Ok(bytes) = std::fs::read(path)
+                        {
+                            this.run_ocr_on_png(bytes, true, cx);
+                            return;
+                        }
+                        this.show_toast(ToastKind::Warn, "剪贴板为空");
+                        cx.notify();
+                    }))
+                    .child(
+                        svg()
+                            .path("icons/clipboard.svg")
+                            .size(px(14.0))
+                            .text_color(t.text_muted),
                     ),
             )
             .child(
                 div()
+                    .id("ocr-btn-swap")
+                    .w(px(27.0))
+                    .h(px(27.0))
+                    .rounded(px(6.0))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("ocr-load-clip")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(t.keycap_bg)
-                            .border_1()
-                            .border_color(t.keycap_border)
-                            .text_size(px(11.0))
-                            .text_color(t.text_primary)
-                            .cursor_pointer()
+                    .justify_center()
+                    .opacity(if can_swap { 1.0 } else { 0.32 })
+                    .when(can_swap, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(hover_btn_bg))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Ok(Some(text)) = this.runtime.platform.read_clipboard_text()
-                                    && !text.trim().is_empty()
-                                {
-                                    this.run_translate_text(text, cx);
-                                } else {
-                                    this.status_hint = Some("剪贴板暂无可用文本".into());
-                                    cx.notify();
+                                let dst = this.ocr_state.translated_text.clone();
+                                if !dst.trim().is_empty() && !this.ocr_state.busy {
+                                    this.ocr_state.translated_text.clear();
+                                    this.run_translate_text(dst, cx);
                                 }
                             }))
-                            .child("翻译剪贴板"),
-                    )
+                    })
                     .child(
-                        div()
-                            .id("ocr-re-translate")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(t.selected_bg)
-                            .border_1()
-                            .border_color(t.selected_border)
-                            .text_size(px(11.0))
-                            .text_color(t.text_primary)
-                            .cursor_pointer()
+                        svg()
+                            .path("icons/swap.svg")
+                            .size(px(14.5))
+                            .text_color(t.text_muted),
+                    ),
+            )
+            .child({
+                let refresh_icon = svg()
+                    .path("icons/refresh.svg")
+                    .size(px(14.0))
+                    .text_color(if busy {
+                        t.accent_metallic
+                    } else {
+                        t.text_muted
+                    });
+                div()
+                    .id("ocr-re-translate")
+                    .w(px(27.0))
+                    .h(px(27.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(if can_refresh || busy { 1.0 } else { 0.32 })
+                    .when(can_refresh, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(hover_btn_bg))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let src = this.ocr_state.source_text.clone();
                                 if !src.trim().is_empty() {
@@ -284,135 +423,235 @@ impl NookimWindow {
                                     this.run_ocr_on_png((*png).clone(), true, cx);
                                 }
                             }))
-                            .child(if self.ocr_state.busy {
-                                "处理中…"
-                            } else {
-                                "重新翻译"
-                            }),
-                    ),
+                    })
+                    .child(if busy {
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(refresh_icon)
+                            .with_animation(
+                                "ocr-refresh-pulse",
+                                Animation::new(Duration::from_millis(950))
+                                    .repeat()
+                                    .with_easing(bounce(ease_in_out)),
+                                |el, v| el.opacity(0.35 + 0.65 * v),
+                            )
+                            .into_any_element()
+                    } else {
+                        refresh_icon.into_any_element()
+                    })
+            })
+            .when(has_any && !busy, |bar| {
+                bar.child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(14.0))
+                        .mx(px(2.0))
+                        .bg(t.hairline),
+                )
+                .child(
+                    div()
+                        .id("ocr-btn-clear")
+                        .w(px(27.0))
+                        .h(px(27.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_btn_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ocr_state.source_text.clear();
+                            this.ocr_state.translated_text.clear();
+                            this.ocr_state.last_image_png = None;
+                            this.ocr_state.last_error = None;
+                            this.ocr_state.copy_feedback = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            svg()
+                                .path("icons/trash.svg")
+                                .size(px(13.5))
+                                .text_color(t.text_muted),
+                        ),
+                )
+            });
+
+        let control_header = div()
+            .h(px(40.0))
+            .px(px(11.0))
+            .border_b_1()
+            .border_color(t.hairline)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(lang_segmented)
+            .child(icon_toolbar);
+
+        let center_badge = div()
+            .relative()
+            .w(px(1.0))
+            .h_full()
+            .bg(t.hairline)
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(-11.0))
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded_full()
+                    .bg(t.window_bg)
+                    .border_1()
+                    .border_color(t.hairline)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if busy {
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path("icons/sparkles.svg")
+                                    .size(px(11.5))
+                                    .text_color(t.accent_metallic),
+                            )
+                            .with_animation(
+                                "ocr-bridge-pulse",
+                                Animation::new(Duration::from_millis(950))
+                                    .repeat()
+                                    .with_easing(bounce(ease_in_out)),
+                                |el, v| el.opacity(0.3 + 0.7 * v),
+                            )
+                            .into_any_element()
+                    } else {
+                        svg()
+                            .path("icons/arrow-right.svg")
+                            .size(px(11.0))
+                            .text_color(t.text_muted)
+                            .into_any_element()
+                    }),
             );
 
-        let model_banners = div()
-            .when(
-                !matches!(ocr_status, AssetStatus::Ready)
-                    || !matches!(tr_status, AssetStatus::Ready),
-                |col| {
-                    col.px(px(12.0))
-                        .pt(px(8.0))
+        let split_panes = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .child(self.render_text_pane(
+                "ocr-src",
+                &self.ocr_state.source_text,
+                "icons/scan-text.svg",
+                true,
+                false,
+                cx,
+            ))
+            .child(center_badge)
+            .child(self.render_text_pane(
+                "ocr-dst",
+                &self.ocr_state.translated_text,
+                "icons/translate.svg",
+                false,
+                busy,
+                cx,
+            ));
+
+        let unified_surface = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .rounded(px(10.0))
+            .bg(t.elevated_bg)
+            .border_1()
+            .border_color(t.hairline)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(control_header)
+            .when(show_ocr_chip || show_tr_chip, |card| {
+                card.child(
+                    div()
+                        .px(px(11.0))
+                        .py(px(5.0))
+                        .border_b_1()
+                        .border_color(t.hairline)
+                        .bg(t.window_bg)
                         .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .when(!matches!(ocr_status, AssetStatus::Ready), |c| {
-                            c.child(self.render_model_banner(
+                        .items_center()
+                        .gap(px(8.0))
+                        .when(show_ocr_chip, |row| {
+                            row.child(self.render_model_chip(
                                 ModelAssetId::PpOcrV5Mobile,
                                 &ocr_status,
                                 cx,
                             ))
                         })
-                        .when(!matches!(tr_status, AssetStatus::Ready), |c| {
-                            c.child(self.render_model_banner(tr_tier, &tr_status, cx))
-                        })
-                },
-            );
-
-        let panes = div()
-            .flex_1()
-            .min_h(px(0.0))
-            .p(px(12.0))
-            .flex()
-            .gap(px(10.0))
-            .child(self.render_text_pane(
-                "ocr-src",
-                "原文",
-                &self.ocr_state.source_text,
-                "截图点击「识字/翻译」、或在搜索框输入 tr <文本>",
-                self.ocr_state.source_text.clone(),
-                true,
-                cx,
-            ))
-            .child(self.render_text_pane(
-                "ocr-dst",
-                "译文（全本地推理）",
-                &self.ocr_state.translated_text,
-                if self.ocr_state.busy {
-                    "正在本地生成译文…"
-                } else {
-                    "译文将显示在这里"
-                },
-                self.ocr_state.translated_text.clone(),
-                false,
-                cx,
-            ));
-
-        let bottom = div()
-            .px(px(12.0))
-            .py(px(6.0))
-            .border_t_1()
-            .border_color(t.hairline)
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_size(px(10.5))
-            .text_color(t.text_muted)
-            .child(worker_label)
-            .when_some(self.ocr_state.last_error.clone(), |row, err| {
-                row.child(
-                    div()
-                        .max_w(px(300.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_color(t.signal_err)
-                        .child(err),
+                        .when(show_tr_chip, |row| {
+                            row.child(self.render_model_chip(tr_tier, &tr_status, cx))
+                        }),
                 )
-            });
+            })
+            .child(split_panes);
 
         div()
             .flex_1()
+            .min_h(px(0.0))
+            .px(px(12.0))
+            .pt(px(2.0))
+            .pb(px(12.0))
             .flex()
             .flex_col()
-            .min_h(px(0.0))
-            .child(lang_bar)
-            .child(model_banners)
-            .child(panes)
-            .child(bottom)
+            .child(unified_surface)
             .into_any_element()
     }
 
-    fn render_model_banner(
+    fn render_model_chip(
         &self,
         id: ModelAssetId,
         status: &AssetStatus,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let (label, action_label, is_downloading) = match status {
+        let short = compact_model_name(id);
+        let (lead_icon, lead_color, meta_text, action_icon, is_downloading) = match status {
             AssetStatus::NotDownloaded => (
-                format!("{}（{}）尚未下载，运行时按需从镜像拉取", id.display_name(), id.size_label()),
-                "立即下载",
+                "icons/sparkles.svg",
+                t.accent_metallic,
+                format!("{short} · {}", id.size_label()),
+                "icons/save.svg",
                 false,
             ),
             AssetStatus::Downloading(p) => (
-                format!(
-                    "正在从 {} 下载 {} · {:.0}% ({:.1} MB/s)",
-                    p.source_label,
-                    id.display_name(),
-                    p.fraction() * 100.0,
-                    p.speed_bps as f64 / (1024.0 * 1024.0)
-                ),
-                "取消",
+                "icons/sparkles.svg",
+                t.accent_metallic,
+                format!("{short} · {:.0}%", p.fraction() * 100.0),
+                "icons/x.svg",
                 true,
             ),
             AssetStatus::Verifying => (
-                format!("正在校验 {} SHA256…", id.display_name()),
-                "取消",
+                "icons/sparkles.svg",
+                t.accent_metallic,
+                format!("{short} · SHA256"),
+                "icons/x.svg",
                 true,
             ),
-            AssetStatus::Failed(e) => (
-                format!("{} 下载失败：{e}", id.display_name()),
-                "重试",
+            AssetStatus::Failed(_) => (
+                "icons/alert-triangle.svg",
+                t.signal_err,
+                short.to_string(),
+                "icons/refresh.svg",
                 false,
             ),
-            AssetStatus::Ready => (format!("{} 已就绪", id.display_name()), "", false),
+            AssetStatus::Ready => (
+                "icons/check.svg",
+                t.signal_ok,
+                short.to_string(),
+                "icons/check.svg",
+                false,
+            ),
         };
         let btn_id = match id {
             ModelAssetId::PpOcrV5Mobile => "ocr-dl-ppocr",
@@ -420,45 +659,36 @@ impl NookimWindow {
             ModelAssetId::HyMt2Light2Bit => "ocr-dl-hymt2",
         };
         div()
-            .px(px(10.0))
-            .py(px(6.0))
+            .h(px(24.0))
+            .pl(px(8.0))
+            .pr(px(4.0))
             .rounded(px(6.0))
             .bg(t.elevated_bg)
             .border_1()
-            .border_color(t.hairline)
+            .border_color(t.keycap_border)
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(8.0))
+            .gap(px(6.0))
+            .text_size(px(10.5))
+            .text_color(t.text_primary)
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(11.0))
-                    .text_color(t.text_primary)
-                    .child(
-                        svg()
-                            .path("icons/sparkles.svg")
-                            .size(px(13.0))
-                            .flex_shrink_0()
-                            .text_color(t.accent_metallic),
-                    )
-                    .child(div().overflow_hidden().whitespace_nowrap().child(label)),
+                svg()
+                    .path(lead_icon)
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(lead_color),
             )
+            .child(div().whitespace_nowrap().child(meta_text))
             .child(
                 div()
                     .id(btn_id)
-                    .px(px(8.0))
-                    .py(px(2.5))
-                    .rounded(px(5.0))
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded(px(4.0))
                     .bg(t.keycap_bg)
-                    .border_1()
-                    .border_color(t.keycap_border)
-                    .text_size(px(10.5))
-                    .text_color(t.text_primary)
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if is_downloading {
@@ -468,117 +698,194 @@ impl NookimWindow {
                         }
                         cx.notify();
                     }))
-                    .child(action_label),
+                    .child(
+                        svg()
+                            .path(action_icon)
+                            .size(px(11.0))
+                            .text_color(t.text_primary),
+                    ),
             )
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_text_pane(
         &self,
         id: &'static str,
-        title: &'static str,
         content: &str,
-        placeholder: &'static str,
-        copy_payload: String,
+        empty_icon: &'static str,
         is_source: bool,
+        pulsing_empty: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let copy_btn_text = copy_payload.clone();
-        let paste_btn_text = copy_payload;
-        let display: SharedString = if content.is_empty() {
-            placeholder.into()
-        } else {
-            content.to_string().into()
-        };
+        let is_light = matches!(t.mode, ThemeMode::AnodizedSilver);
+        let action_hover_bg = if is_light { t.elevated_bg } else { t.keycap_bg };
+        let is_empty = content.trim().is_empty();
+        let is_copied = self
+            .ocr_state
+            .copy_feedback
+            .is_some_and(|(src, _)| src == is_source);
+        let from_image = is_source && self.ocr_state.last_image_png.is_some();
+
+        let copy_payload = content.to_string();
+        let paste_payload = content.to_string();
+        let display: SharedString = content.to_string().into();
+
         div()
+            .relative()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .rounded(px(8.0))
-            .bg(t.elevated_bg)
-            .border_1()
-            .border_color(t.hairline)
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .border_b_1()
+            .child(if is_empty {
+                let watermark = div()
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .rounded(px(11.0))
+                    .bg(t.window_bg)
+                    .border_1()
                     .border_color(t.hairline)
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .justify_center()
                     .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(t.text_muted)
-                            .child(title),
-                    )
-                    .when(!content.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .id(if is_source { "ocr-copy-src" } else { "ocr-copy-dst" })
-                                        .px(px(6.5))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(t.keycap_bg)
-                                        .border_1()
-                                        .border_color(t.keycap_border)
-                                        .text_size(px(10.5))
-                                        .text_color(t.text_primary)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.runtime.clipboard.mark_self_copied(&copy_btn_text);
-                                            let _ = this.runtime.platform.copy_text(&copy_btn_text);
-                                            this.status_hint = Some("已复制到剪贴板".into());
-                                            cx.notify();
-                                        }))
-                                        .child("复制"),
-                                )
-                                .child(
-                                    div()
-                                        .id(if is_source { "ocr-paste-src" } else { "ocr-paste-dst" })
-                                        .px(px(6.5))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(t.selected_bg)
-                                        .border_1()
-                                        .border_color(t.selected_border)
-                                        .text_size(px(10.5))
-                                        .text_color(t.text_primary)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.perform_auto_paste(paste_btn_text.clone(), cx);
-                                        }))
-                                        .child("回贴"),
-                                ),
-                        )
-                    }),
-            )
-            .child(
+                        svg()
+                            .path(empty_icon)
+                            .size(px(19.0))
+                            .text_color(if pulsing_empty {
+                                t.accent_metallic
+                            } else {
+                                t.text_muted
+                            }),
+                    );
+                div()
+                    .id(id)
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if pulsing_empty {
+                        watermark
+                            .with_animation(
+                                "ocr-empty-pulse",
+                                Animation::new(Duration::from_millis(1050))
+                                    .repeat()
+                                    .with_easing(bounce(ease_in_out)),
+                                |el, v| el.opacity(0.32 + 0.58 * v),
+                            )
+                            .into_any_element()
+                    } else {
+                        watermark.opacity(0.46).into_any_element()
+                    })
+                    .into_any_element()
+            } else {
                 div()
                     .id(id)
                     .flex_1()
                     .min_h(px(0.0))
-                    .p(px(10.0))
+                    .px(px(15.0))
+                    .pt(px(13.0))
+                    .pb(px(42.0))
                     .overflow_y_scroll()
-                    .text_xs()
-                    .text_color(if content.is_empty() {
-                        t.text_muted
-                    } else {
-                        t.text_primary
-                    })
-                    .child(display),
-            )
+                    .text_size(px(13.5))
+                    .line_height(px(21.0))
+                    .text_color(t.text_primary)
+                    .child(display)
+                    .into_any_element()
+            })
+            .when(!is_empty && from_image, |pane| {
+                pane.child(
+                    div()
+                        .absolute()
+                        .left(px(13.0))
+                        .bottom(px(11.0))
+                        .opacity(0.45)
+                        .child(
+                            svg()
+                                .path("icons/image.svg")
+                                .size(px(13.0))
+                                .text_color(t.text_muted),
+                        ),
+                )
+            })
+            .when(!is_empty, |pane| {
+                pane.child(
+                    div()
+                        .absolute()
+                        .right(px(10.0))
+                        .bottom(px(9.0))
+                        .p(px(2.0))
+                        .rounded(px(7.0))
+                        .bg(t.window_bg)
+                        .border_1()
+                        .border_color(t.keycap_border)
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id(if is_source {
+                                    "ocr-copy-src"
+                                } else {
+                                    "ocr-copy-dst"
+                                })
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(action_hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.runtime.clipboard.mark_self_copied(&copy_payload);
+                                    let _ = this.runtime.platform.copy_text(&copy_payload);
+                                    this.mark_ocr_copied(is_source, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if is_copied {
+                                            "icons/check.svg"
+                                        } else {
+                                            "icons/copy.svg"
+                                        })
+                                        .size(px(12.5))
+                                        .text_color(if is_copied {
+                                            t.signal_ok
+                                        } else {
+                                            t.text_muted
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(if is_source {
+                                    "ocr-paste-src"
+                                } else {
+                                    "ocr-paste-dst"
+                                })
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(action_hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.perform_auto_paste(paste_payload.clone(), cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path("icons/enter.svg")
+                                        .size(px(12.5))
+                                        .text_color(t.text_primary),
+                                ),
+                        ),
+                )
+            })
             .into_any_element()
     }
 }

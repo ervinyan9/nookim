@@ -3024,24 +3024,18 @@ impl Render for CaptureOverlayWindow {
             );
         }
 
-        if let Some((ref msg, _)) = self.toast {
-            root = root.child(
-                div()
-                    .id("capture-toast")
-                    .absolute()
-                    .left(px((vw * 0.5 - 80.0).max(EDGE_PAD)))
-                    .top(px(28.0))
-                    .px(px(12.0))
-                    .py(px(5.0))
-                    .rounded(px(7.0))
-                    .bg(rgba(0x0f1218f5))
-                    .border_1()
-                    .border_color(rgba(0x38bdf880))
-                    .text_size(px(11.5))
-                    .text_color(rgba(0xf8fafcff))
-                    .whitespace_nowrap()
-                    .child(msg.clone()),
-            );
+        if let Some((ref msg, token)) = self.toast {
+            root = root.child(crate::toast::render_toast_capsule(
+                "capture-toast",
+                token,
+                "icons/check.svg",
+                rgba(0x4ade80ff),
+                msg.clone(),
+                rgba(0x0f1218f5),
+                rgba(0xffffff2e),
+                rgba(0xf8fafcff),
+                28.0,
+            ));
         }
 
         root

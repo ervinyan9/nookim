@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nookim_kernel::ScopedStorage;
-use nookim_platform::create_platform_hal;
+use nookim_platform::{DesktopEdge, create_platform_hal};
 use nookim_sdk::{
     Action, ActionOutcome, Capability, ListRow, McpExposurePolicy, ModuleContext, ModuleError,
     ModuleManifest, ModuleResult, NookimModule, Payload, QueryContext, QueryHit, RowSignal,
@@ -20,6 +20,7 @@ pub const ACTION_CLEAR: &str = "stash.clear";
 pub const DEFAULT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 const STORAGE_KEY_ITEMS: &str = "items";
+const STORAGE_KEY_EDGE: &str = "edge";
 const MAX_TEXT_TITLE_CHARS: usize = 48;
 
 static NEXT_ITEM_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -49,6 +50,7 @@ impl StashItem {
 pub struct StashHandle {
     storage: Arc<ScopedStorage>,
     write_lock: Arc<Mutex<()>>,
+    revision: Arc<AtomicU64>,
 }
 
 impl StashHandle {
@@ -56,11 +58,44 @@ impl StashHandle {
         Self {
             storage,
             write_lock: Arc::new(Mutex::new(())),
+            revision: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    fn bump_version(&self) {
+        self.revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn edge(&self) -> DesktopEdge {
+        match self.storage.get_kv(MODULE_ID, STORAGE_KEY_EDGE) {
+            Ok(Some(raw)) if raw.trim().eq_ignore_ascii_case("left") => DesktopEdge::Left,
+            _ => DesktopEdge::Right,
+        }
+    }
+
+    pub fn set_edge(&self, edge: DesktopEdge) {
+        let value = match edge {
+            DesktopEdge::Left => "left",
+            DesktopEdge::Right => "right",
+        };
+        let _ = self.storage.put_kv(MODULE_ID, STORAGE_KEY_EDGE, value);
+        self.bump_version();
     }
 
     pub fn add_file(&self, path: PathBuf, ttl_ms: Option<u64>) -> StashItem {
         self.add_file_at(path, ttl_ms, current_time_ms())
+    }
+
+    pub fn add_files(&self, paths: Vec<PathBuf>, ttl_ms: Option<u64>) -> Vec<StashItem> {
+        let now_ms = current_time_ms();
+        paths
+            .into_iter()
+            .map(|p| self.add_file_at(p, ttl_ms, now_ms))
+            .collect()
     }
 
     pub fn add_file_at(&self, path: PathBuf, ttl_ms: Option<u64>, now_ms: u64) -> StashItem {
@@ -86,12 +121,14 @@ impl StashHandle {
             return false;
         }
         self.save_items_locked(&items);
+        self.bump_version();
         true
     }
 
     pub fn clear(&self) {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.save_items_locked(&[]);
+        self.bump_version();
     }
 
     pub fn list_active(&self) -> Vec<StashItem> {
@@ -105,6 +142,7 @@ impl StashHandle {
         items.retain(|item| !item.is_expired_at(now_ms));
         if items.len() != before {
             self.save_items_locked(&items);
+            self.bump_version();
         }
         items.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
         items
@@ -162,6 +200,21 @@ impl StashHandle {
         let mut items = self.load_items_locked();
         items.retain(|item| !item.is_expired_at(now_ms));
 
+        if let StashKind::File { path: ref incoming } = kind
+            && let Some(pos) = items.iter().position(|existing| {
+                matches!(&existing.kind, StashKind::File { path } if path == incoming)
+            })
+        {
+            let mut updated = items.remove(pos);
+            updated.title = title;
+            updated.created_at_ms = now_ms;
+            updated.expires_at_ms = expires_at_ms;
+            items.insert(0, updated.clone());
+            self.save_items_locked(&items);
+            self.bump_version();
+            return updated;
+        }
+
         let id = loop {
             let seq = NEXT_ITEM_SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate = format!("stash-{now_ms}-{seq}");
@@ -179,6 +232,7 @@ impl StashHandle {
         };
         items.insert(0, item.clone());
         self.save_items_locked(&items);
+        self.bump_version();
         item
     }
 
@@ -749,6 +803,35 @@ mod tests {
         assert!(matches!(clear_outcome, ActionOutcome::StatusHint(_)));
         assert!(handle.list_active().is_empty());
         assert!(file.exists());
+
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn duplicate_file_refreshes_and_edge_persists() {
+        let storage = test_storage();
+        let handle = StashHandle::new(storage.clone());
+        assert_eq!(handle.edge(), DesktopEdge::Right);
+        let v0 = handle.version();
+        handle.set_edge(DesktopEdge::Left);
+        assert_eq!(handle.edge(), DesktopEdge::Left);
+        assert!(handle.version() > v0);
+
+        let handle2 = StashHandle::new(storage);
+        assert_eq!(handle2.edge(), DesktopEdge::Left);
+
+        let file = make_temp_file("dedupe_target");
+        let first = handle2.add_file_at(file.clone(), Some(5_000), 100);
+        let _other = handle2.add_text_at("other".into(), Some(0), 200);
+        let v1 = handle2.version();
+        let second = handle2.add_file_at(file.clone(), Some(9_000), 300);
+        assert_eq!(first.id, second.id);
+        assert_eq!(second.created_at_ms, 300);
+        assert_eq!(second.expires_at_ms, 9_300);
+        assert!(handle2.version() > v1);
+        let active = handle2.list_active_at(350);
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].id, first.id);
 
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }

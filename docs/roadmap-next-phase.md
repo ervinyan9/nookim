@@ -15,10 +15,11 @@
 - **常用语（`mod-snippets`）**：短码展开、动态占位符（日期/剪贴板）、`Auto-Paste` 回贴（仅桌角输入框内生效，不挂全局键盘钩子）。
 - **暂存格（`mod-stash`）**：临时文件/片段托盘、自动过期清理、双端原生拖出（macOS `NSDraggingSession` / Windows OLE `DoDragDrop`）。
 - **计算器升级（`mod-calculator`）**：四则运算增强 + 单位换算 + 汇率查询（本地缓存离线可用）。
+- **术语簿（`mod-lexicon`）**：[lexicon-plan.md](lexicon-plan.md)（本地优先业务术语库 + 可选 Gemini `gemini-3.8-flash` 结构化一屏短卡反查、预设范式透镜与受控链式扫盲）。
 - **零配置气温角标（轻量替代 `curl`）**：彻底移除 `curl` / `curl.exe` 子进程，改为内置轻量 HTTP；**0 Key、0 手动配置、开箱即用**——`ipwho.is/?lang=zh-CN` 自动获取中文省市与经纬度 + `Open-Meteo` 查实时气温（本地缓存 30 分钟，离线静默隐藏）。
 
 ### 明确排除（本轮不做）
-- Quick AI 问答、外部 MCP 网关（`rmcp`）、截图控件吸附（`IUIAutomation`）、WGC 黄框兜底、原图擦字重排翻译、长文档 PDF 大模型。
+- 自由闲聊式 Quick AI 对话框、外部 MCP 网关（`rmcp`）、截图控件吸附（`IUIAutomation`）、WGC 黄框兜底、原图擦字重排翻译、长文档 PDF 大模型。
 
 ---
 

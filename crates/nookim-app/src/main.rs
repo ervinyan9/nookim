@@ -7,6 +7,7 @@ use mod_calculator::CalculatorModule;
 use mod_clipboard::ClipboardModule;
 use mod_config_sync::{ConfigSyncHandle, ConfigSyncModule};
 use mod_launcher::{LauncherModule, QuicklinkItem, WorkspaceItem};
+use mod_lexicon::{LexiconHandle, LexiconModule};
 use mod_model_hub::{ModelHubHandle, ModelMirror};
 use mod_ocr_translate::{OcrTranslateHandle, OcrTranslateModule};
 use mod_peer_link::{PeerLinkConfig, PeerLinkHandle, PeerLinkModule, run_proxy_command_tunnel};
@@ -21,7 +22,8 @@ use mod_system_doctor::SystemDoctorModule;
 use mod_window_mgr::{WindowMgrHandle, WindowMgrModule};
 use nookim_kernel::{
     ACTION_CLIPBOARD_OPEN, ACTION_LAUNCHER_TOGGLE, ACTION_SCREENSHOT_CAPTURE, ActionRegistry,
-    ConfigService, HotkeyRegistry, LogicalWorkspace, ModuleSupervisor, ScopedStorage,
+    ConfigService, HotkeyRegistry, LogicalWorkspace, ModuleState, ModuleSupervisor,
+    SHARED_CONFIG_SCHEMA_JSON, ScopedStorage, THEME_SCHEMA_JSON,
 };
 use nookim_platform::{
     IpcRequest, KeymapHostHandle, acquire_single_instance, create_platform_hal,
@@ -29,7 +31,7 @@ use nookim_platform::{
     show_system_notification, start_ipc_server, start_platform_daemon,
 };
 use nookim_sdk::HotkeySpec;
-use nookim_shell::{ShellRuntime, run_shell};
+use nookim_shell::{ShellRuntime, ThemeRegistry, run_shell};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -85,6 +87,16 @@ fn main() {
         return;
     }
 
+    if args.get(1).map(String::as_str) == Some("config") {
+        run_config_cli(&args[2..]);
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("theme") {
+        run_theme_cli(&args[2..]);
+        return;
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--export-config") {
         let out_path = args.get(pos + 1).map(PathBuf::from);
         run_export_config(out_path);
@@ -106,7 +118,8 @@ fn main() {
     };
 
     let data_dir = default_data_dir();
-    let config_dir = data_dir.join("config");
+    let config_dir = default_config_dir();
+    ConfigService::migrate_legacy_dir_if_needed(&config_dir, &data_dir.join("config"));
     let db_path = data_dir.join("nookim.db");
 
     let platform: Arc<dyn nookim_platform::PlatformHal> = Arc::from(create_platform_hal());
@@ -130,72 +143,6 @@ fn main() {
             .insert(ws_id, cwd.to_string_lossy().to_string());
         let _ = config.save_all();
     }
-
-    let actions = ActionRegistry::with_core_defaults();
-    let mut hotkeys = HotkeyRegistry::for_current_os(config.platform.windows_mac_keymap_enabled);
-    hotkeys.sync_from_actions(&actions, &config.platform.hotkeys);
-
-    let primary_hk = hotkeys
-        .get(ACTION_LAUNCHER_TOGGLE)
-        .and_then(|e| e.binding.clone());
-    let screenshot_hk = hotkeys
-        .get(ACTION_SCREENSHOT_CAPTURE)
-        .and_then(|e| e.binding.clone());
-    let clipboard_hk = hotkeys
-        .get(ACTION_CLIPBOARD_OPEN)
-        .and_then(|e| e.binding.clone());
-    let fallback_hk = config
-        .device
-        .fallback_launcher_hotkey
-        .as_deref()
-        .and_then(HotkeySpec::parse);
-
-    let daemon = Arc::new(start_platform_daemon(
-        primary_hk.as_ref(),
-        fallback_hk.as_ref(),
-        screenshot_hk.as_ref(),
-        clipboard_hk.as_ref(),
-    ));
-    if let Some(conflict) = &daemon.hotkey_status().conflict_note
-        && !daemon.hotkey_status().used_fallback
-    {
-        hotkeys.mark_external_conflict(ACTION_LAUNCHER_TOGGLE, conflict.clone());
-    }
-    if let Some(conflict) = &daemon.screenshot_hotkey_status().conflict_note
-        && !daemon.screenshot_hotkey_status().used_fallback
-    {
-        hotkeys.mark_external_conflict(ACTION_SCREENSHOT_CAPTURE, conflict.clone());
-    }
-    if let Some(conflict) = &daemon.clipboard_hotkey_status().conflict_note
-        && !daemon.clipboard_hotkey_status().used_fallback
-    {
-        hotkeys.mark_external_conflict(ACTION_CLIPBOARD_OPEN, conflict.clone());
-    }
-    let window_action_bindings: Vec<(String, Option<HotkeySpec>)> = actions
-        .list()
-        .into_iter()
-        .filter(|spec| spec.id.starts_with("window.") && spec.allow_global_hotkey)
-        .map(|spec| {
-            let binding = hotkeys.get(&spec.id).and_then(|e| e.binding.clone());
-            (spec.id.clone(), binding)
-        })
-        .collect();
-    for (action_id, binding) in window_action_bindings {
-        if let Some(spec) = binding.as_ref() {
-            let status = daemon.rebind_action_hotkey(&action_id, Some(spec));
-            if let Some(conflict) = status.conflict_note {
-                hotkeys.mark_external_conflict(&action_id, conflict);
-            }
-        }
-    }
-
-    let _ipc_server = match start_ipc_server() {
-        Ok(handle) => Some(handle),
-        Err(err) => {
-            eprintln!("nookim ipc listener warning: {err}");
-            None
-        }
-    };
 
     let storage = Arc::new(
         ScopedStorage::open_file(&db_path).expect("failed to initialize nookim sqlite storage"),
@@ -227,6 +174,8 @@ fn main() {
     let snippets_handle = SnippetsHandle::new(storage.clone());
     let snippets_module = SnippetsModule::new(snippets_handle.clone());
     let (stash_module, stash_handle) = StashModule::new(storage.clone());
+    let lexicon_handle = LexiconHandle::new(storage.clone());
+    let lexicon_module = LexiconModule::new(lexicon_handle.clone());
 
     let model_hub = ModelHubHandle::new(data_dir.join("models"), data_dir.join("runtime"));
     model_hub.set_mirror(
@@ -248,6 +197,7 @@ fn main() {
         },
     );
     let peer_link_module = PeerLinkModule::new(peer_link_handle.clone());
+    let (proc_module, proc_handle) = ProcModule::new_with_handle();
 
     let config_sync_handle = ConfigSyncHandle::new(
         config_dir.clone(),
@@ -264,15 +214,136 @@ fn main() {
     supervisor.register(Box::new(scratchpad_module));
     supervisor.register(Box::new(snippets_module));
     supervisor.register(Box::new(stash_module));
+    supervisor.register(Box::new(lexicon_module));
     supervisor.register(Box::new(ocr_translate_module));
     supervisor.register(Box::new(peer_link_module));
     supervisor.register(Box::new(config_sync_module));
-    supervisor.register(Box::new(ProcModule::new()));
+    supervisor.register(Box::new(proc_module));
     supervisor.register(Box::new(CalculatorModule::default()));
     supervisor.register(Box::new(clipboard_module));
     supervisor.register(Box::new(ScreenshotModule));
     supervisor.register(Box::new(QuickRunModule::default()));
     supervisor.register(Box::new(SystemDoctorModule::default()));
+
+    let initial_snaps = supervisor.snapshots();
+    for snap in &initial_snaps {
+        if !snap.manifest.core_locked
+            && config
+                .platform
+                .disabled_modules
+                .iter()
+                .any(|id| id == snap.manifest.id)
+            && snap.state == ModuleState::Active
+        {
+            let _ = supervisor.disable_module(snap.manifest.id);
+        }
+    }
+    let mut disabled_dirty = false;
+    let synced_snaps = supervisor.snapshots();
+    for snap in &synced_snaps {
+        if !snap.manifest.core_locked
+            && snap.state == ModuleState::Disabled
+            && !config
+                .platform
+                .disabled_modules
+                .iter()
+                .any(|id| id == snap.manifest.id)
+        {
+            config
+                .platform
+                .disabled_modules
+                .push(snap.manifest.id.to_string());
+            disabled_dirty = true;
+        }
+    }
+    if disabled_dirty {
+        let _ = config.save_all();
+    }
+
+    let actions = ActionRegistry::with_core_defaults();
+    let mut hotkeys = HotkeyRegistry::for_current_os(config.platform.windows_mac_keymap_enabled);
+    hotkeys.sync_from_actions(&actions, &config.platform.hotkeys);
+    for snap in &synced_snaps {
+        if !snap.manifest.core_locked && snap.state != ModuleState::Active {
+            hotkeys.suspend_module(&actions, snap.manifest.id);
+        }
+    }
+
+    let is_module_active = |id: &'static str| supervisor.state_of(id) == Some(ModuleState::Active);
+
+    let primary_hk = hotkeys
+        .get(ACTION_LAUNCHER_TOGGLE)
+        .and_then(|e| e.binding.clone());
+    let screenshot_hk = if is_module_active("builtin.screenshot") {
+        hotkeys
+            .get(ACTION_SCREENSHOT_CAPTURE)
+            .and_then(|e| e.binding.clone())
+    } else {
+        None
+    };
+    let clipboard_hk = if is_module_active("builtin.clipboard") {
+        hotkeys
+            .get(ACTION_CLIPBOARD_OPEN)
+            .and_then(|e| e.binding.clone())
+    } else {
+        None
+    };
+    let fallback_hk = config
+        .device
+        .fallback_launcher_hotkey
+        .as_deref()
+        .and_then(HotkeySpec::parse);
+
+    let daemon = Arc::new(start_platform_daemon(
+        primary_hk.as_ref(),
+        fallback_hk.as_ref(),
+        screenshot_hk.as_ref(),
+        clipboard_hk.as_ref(),
+    ));
+    if let Some(conflict) = &daemon.hotkey_status().conflict_note
+        && !daemon.hotkey_status().used_fallback
+    {
+        hotkeys.mark_external_conflict(ACTION_LAUNCHER_TOGGLE, conflict.clone());
+    }
+    if screenshot_hk.is_some()
+        && let Some(conflict) = &daemon.screenshot_hotkey_status().conflict_note
+        && !daemon.screenshot_hotkey_status().used_fallback
+    {
+        hotkeys.mark_external_conflict(ACTION_SCREENSHOT_CAPTURE, conflict.clone());
+    }
+    if clipboard_hk.is_some()
+        && let Some(conflict) = &daemon.clipboard_hotkey_status().conflict_note
+        && !daemon.clipboard_hotkey_status().used_fallback
+    {
+        hotkeys.mark_external_conflict(ACTION_CLIPBOARD_OPEN, conflict.clone());
+    }
+    if is_module_active("builtin.window_mgr") {
+        let window_action_bindings: Vec<(String, Option<HotkeySpec>)> = actions
+            .list()
+            .into_iter()
+            .filter(|spec| spec.id.starts_with("window.") && spec.allow_global_hotkey)
+            .map(|spec| {
+                let binding = hotkeys.get(&spec.id).and_then(|e| e.binding.clone());
+                (spec.id.clone(), binding)
+            })
+            .collect();
+        for (action_id, binding) in window_action_bindings {
+            if let Some(spec) = binding.as_ref() {
+                let status = daemon.rebind_action_hotkey(&action_id, Some(spec));
+                if let Some(conflict) = status.conflict_note {
+                    hotkeys.mark_external_conflict(&action_id, conflict);
+                }
+            }
+        }
+    }
+
+    let _ipc_server = match start_ipc_server() {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!("nookim ipc listener warning: {err}");
+            None
+        }
+    };
 
     run_shell(ShellRuntime {
         supervisor: Arc::new(Mutex::new(supervisor)),
@@ -288,9 +359,11 @@ fn main() {
         scratchpad: scratchpad_handle,
         snippets: snippets_handle,
         stash: stash_handle,
+        lexicon: lexicon_handle,
         model_hub,
         ocr_translate: ocr_translate_handle,
         peer_link: peer_link_handle,
+        proc: proc_handle,
         config_sync: config_sync_handle,
         keymap,
         config_dir,
@@ -369,7 +442,8 @@ fn run_doctor() {
 
 fn run_export_config(out_path: Option<PathBuf>) {
     let hal = create_platform_hal();
-    let config_dir = default_data_dir().join("config");
+    let config_dir = default_config_dir();
+    ConfigService::migrate_legacy_dir_if_needed(&config_dir, &default_data_dir().join("config"));
     let config = match ConfigService::load_or_create(&config_dir, hal.os_name()) {
         Ok(c) => c,
         Err(err) => {
@@ -399,7 +473,8 @@ fn run_export_config(out_path: Option<PathBuf>) {
 
 fn run_import_config(in_path: Option<PathBuf>) {
     let hal = create_platform_hal();
-    let config_dir = default_data_dir().join("config");
+    let config_dir = default_config_dir();
+    ConfigService::migrate_legacy_dir_if_needed(&config_dir, &default_data_dir().join("config"));
     let mut config = match ConfigService::load_or_create(&config_dir, hal.os_name()) {
         Ok(c) => c,
         Err(err) => {
@@ -415,7 +490,7 @@ fn run_import_config(in_path: Option<PathBuf>) {
                 println!("  所有逻辑工作区均已绑定本机目录。");
             } else {
                 println!(
-                    "  以下逻辑工作区需要在本机设置中心「设备与同步」重绑本地路径 ({} 个):",
+                    "  以下逻辑工作区需要在本机设置中心「同步与数据」重绑本地路径 ({} 个):",
                     report.missing_workspace_bindings.len()
                 );
                 for ws in &report.missing_workspace_bindings {
@@ -614,7 +689,9 @@ fn run_link_worker_cli() {
         eprintln!("无法打开数据库");
         std::process::exit(1);
     };
-    let config = ConfigService::load_or_create(data_dir.join("config"), std::env::consts::OS).ok();
+    let config_dir = default_config_dir();
+    ConfigService::migrate_legacy_dir_if_needed(&config_dir, &data_dir.join("config"));
+    let config = ConfigService::load_or_create(&config_dir, std::env::consts::OS).ok();
     let handle = PeerLinkHandle::new(
         Arc::new(storage),
         PeerLinkConfig {
@@ -654,6 +731,109 @@ fn default_downloads_dir() -> PathBuf {
             PathBuf::from(home).join("Downloads").join("Nookim")
         } else {
             default_data_dir().join("downloads")
+        }
+    }
+}
+
+fn run_config_cli(args: &[String]) {
+    let config_dir = default_config_dir();
+    ConfigService::migrate_legacy_dir_if_needed(&config_dir, &default_data_dir().join("config"));
+    let sub = args.first().map(String::as_str).unwrap_or("path");
+    match sub {
+        "path" => {
+            println!("{}", config_dir.display());
+        }
+        "schema" => {
+            let which = args.get(1).map(String::as_str).unwrap_or("shared");
+            if which == "theme" {
+                println!("{THEME_SCHEMA_JSON}");
+            } else {
+                println!("{SHARED_CONFIG_SCHEMA_JSON}");
+            }
+        }
+        "show" => {
+            let hal = create_platform_hal();
+            match ConfigService::load_or_create(&config_dir, hal.os_name()) {
+                Ok(cfg) => {
+                    let payload = serde_json::json!({
+                        "config_dir": config_dir.to_string_lossy(),
+                        "shared": cfg.shared,
+                        "platform": cfg.platform,
+                        "device": cfg.device,
+                    });
+                    if let Ok(pretty) = serde_json::to_string_pretty(&payload) {
+                        println!("{pretty}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("加载配置失败: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => {
+            eprintln!("用法: nookim-app config [path|show|schema [shared|theme]]");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run_theme_cli(args: &[String]) {
+    let config_dir = default_config_dir();
+    ConfigService::migrate_legacy_dir_if_needed(&config_dir, &default_data_dir().join("config"));
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => {
+            let reg = ThemeRegistry::load(&config_dir);
+            let items: Vec<_> = reg
+                .entries()
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "id": e.id,
+                        "name": e.name,
+                        "description": e.description,
+                        "base": if e.is_dark { "dark" } else { "light" },
+                        "custom": e.is_custom,
+                        "icon_pack": e.icon_pack,
+                    })
+                })
+                .collect();
+            let payload = serde_json::json!({
+                "themes_dir": config_dir.join("themes").to_string_lossy(),
+                "icons_dir": config_dir.join("icons").to_string_lossy(),
+                "themes": items,
+            });
+            if let Ok(pretty) = serde_json::to_string_pretty(&payload) {
+                println!("{pretty}");
+            }
+        }
+        _ => {
+            eprintln!("用法: nookim-app theme list");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn default_config_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("NOOKIM_HOME")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom.trim());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            return PathBuf::from(profile).join(".nookim");
+        }
+        default_data_dir().join("config")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join(".nookim")
+        } else {
+            default_data_dir().join("config")
         }
     }
 }

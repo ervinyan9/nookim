@@ -479,6 +479,7 @@ impl NookimModule for LauncherModule {
                 &bm_frecency,
                 &browsers,
                 14,
+                true,
             );
         }
 
@@ -694,7 +695,8 @@ impl NookimModule for LauncherModule {
                 q,
                 &bm_frecency,
                 &browsers,
-                6,
+                3,
+                false,
             ));
         }
 
@@ -1130,6 +1132,10 @@ fn query_projects(module_id: &str, cat: &LauncherCatalog, proj_query: &str) -> V
     hits
 }
 
+fn is_pure_numeric_query(q: &str) -> bool {
+    !q.is_empty() && q.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn query_bookmarks(
     module_id: &str,
     entries: &[BookmarkEntry],
@@ -1137,6 +1143,7 @@ fn query_bookmarks(
     frecency: &HashMap<String, u32>,
     browsers: &[InstalledBrowser],
     limit: usize,
+    explicit_prefix: bool,
 ) -> Vec<QueryHit> {
     if q.is_empty() {
         let mut ranked: Vec<(&BookmarkEntry, u32)> = entries
@@ -1160,11 +1167,17 @@ fn query_bookmarks(
     let pattern = Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart);
     let mut buf = Vec::new();
     let q_lower = q.to_ascii_lowercase();
+    let skip_url_match = !explicit_prefix && is_pure_numeric_query(q);
 
     let mut bm_hits = Vec::new();
     for bm in entries {
         let url_clean = strip_url_scheme(&bm.url);
         let url_lower = url_clean.to_ascii_lowercase();
+        let host_alias = if skip_url_match {
+            None
+        } else {
+            Some(bm.host.as_str())
+        };
         let mut best_score = match_preindexed(
             &pattern,
             &mut matcher,
@@ -1172,24 +1185,27 @@ fn query_bookmarks(
             &bm.title,
             &bm.full_pinyin,
             &bm.abbr_pinyin,
-            Some(bm.host.as_str()),
+            host_alias,
         );
 
-        buf.clear();
-        if let Some(url_fuzzy) = pattern.score(Utf32Str::new(url_clean, &mut buf), &mut matcher) {
-            best_score = Some(best_score.map_or(url_fuzzy, |cur| cur.max(url_fuzzy)));
-        }
-        if url_lower.contains(&q_lower) {
-            let substr_bonus = 60u32.saturating_add((q_lower.len() as u32).min(24) * 4);
-            best_score = Some(best_score.map_or(substr_bonus, |cur| cur.max(substr_bonus)));
+        if !skip_url_match {
+            buf.clear();
+            if let Some(url_fuzzy) = pattern.score(Utf32Str::new(url_clean, &mut buf), &mut matcher)
+            {
+                best_score = Some(best_score.map_or(url_fuzzy, |cur| cur.max(url_fuzzy)));
+            }
+            if url_lower.contains(&q_lower) {
+                let substr_bonus = 60u32.saturating_add((q_lower.len() as u32).min(24) * 4);
+                best_score = Some(best_score.map_or(substr_bonus, |cur| cur.max(substr_bonus)));
+            }
         }
 
         if let Some(s) = best_score {
             let freq = frecency.get(&bm.id).copied().unwrap_or(0);
             let prefix_bonus = if bm.title.to_ascii_lowercase().starts_with(&q_lower)
                 || bm.abbr_pinyin.starts_with(&q_lower)
-                || bm.host.starts_with(&q_lower)
-                || url_lower.starts_with(&q_lower)
+                || (!skip_url_match
+                    && (bm.host.starts_with(&q_lower) || url_lower.starts_with(&q_lower)))
             {
                 50
             } else {
@@ -1959,6 +1975,88 @@ mod tests {
             out,
             ActionOutcome::OpenExternalUrl(ref u) if u == "https://dash.cloudflare.com/"
         ));
+    }
+
+    #[test]
+    fn unprefixed_numeric_query_skips_url_ip_match_but_keeps_title_match() {
+        let module = LauncherModule::with_custom_data(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                BookmarkEntry::new("内网监控", "http://10.126.126.103:3000/dashboard", "运维", "Chrome"),
+                BookmarkEntry::new("测试环境", "http://10.126.126.103:8080/login", "运维", "Chrome"),
+                BookmarkEntry::new("构建平台", "http://10.126.126.103:9000/ci", "运维", "Chrome"),
+                BookmarkEntry::new("网关控制台", "http://10.126.126.103:9443/admin", "运维", "Chrome"),
+                BookmarkEntry::new("10086 网上营业厅", "https://service.example.com", "常用", "Chrome"),
+            ],
+        );
+
+        let numeric_hits = module.query(&QueryContext {
+            raw_input: "10".into(),
+            clipboard: None,
+        });
+        assert_eq!(numeric_hits.len(), 1);
+        assert_eq!(numeric_hits[0].title, "10086 网上营业厅");
+
+        let bm_ip_hits = module.query(&QueryContext {
+            raw_input: "bm 103".into(),
+            clipboard: None,
+        });
+        assert_eq!(bm_ip_hits.len(), 4);
+        assert!(bm_ip_hits.iter().all(|h| h.icon == "bookmark"));
+
+        let zh_prefix_hits = module.query(&QueryContext {
+            raw_input: "书签 103".into(),
+            clipboard: None,
+        });
+        assert_eq!(zh_prefix_hits.len(), 4);
+        assert!(zh_prefix_hits.iter().all(|h| h.icon == "bookmark"));
+
+        let title_hits = module.query(&QueryContext {
+            raw_input: "内网监控".into(),
+            clipboard: None,
+        });
+        assert_eq!(title_hits.len(), 1);
+        assert_eq!(title_hits[0].title, "内网监控");
+    }
+
+    #[test]
+    fn unprefixed_bookmarks_capped_at_three_while_bm_prefix_allows_more() {
+        let bookmarks: Vec<BookmarkEntry> = (1..=6)
+            .map(|i| {
+                BookmarkEntry::new(
+                    format!("Docs 指南 {i}"),
+                    format!("https://docs.example.com/guide-{i}"),
+                    "文档",
+                    "Chrome",
+                )
+            })
+            .collect();
+        let module = LauncherModule::with_custom_data(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            bookmarks,
+        );
+
+        let unprefixed = module.query(&QueryContext {
+            raw_input: "docs".into(),
+            clipboard: None,
+        });
+        let unprefixed_bm_count = unprefixed.iter().filter(|h| h.icon == "bookmark").count();
+        assert_eq!(unprefixed_bm_count, 3);
+
+        let prefixed = module.query(&QueryContext {
+            raw_input: "bm docs".into(),
+            clipboard: None,
+        });
+        assert_eq!(prefixed.len(), 6);
+        assert!(prefixed.iter().all(|h| h.icon == "bookmark"));
     }
 
     #[test]

@@ -64,6 +64,32 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 PLIST_PATH="${CONTENTS_DIR}/Info.plist"
 ZIP_PATH="${DIST_DIR}/nookim-macos.zip"
 SHA_PATH="${DIST_DIR}/nookim-macos.sha256.txt"
+BUNDLE_ID="com.nookim.desktop"
+
+resolve_sign_identity() {
+  if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
+    printf '%s' "${MACOS_SIGN_IDENTITY}"
+    return 0
+  fi
+  if ! command -v security >/dev/null 2>&1; then
+    printf '%s' "-"
+    return 0
+  fi
+  local identities match
+  identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  match="$(printf '%s\n' "${identities}" | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1)"
+  if [ -z "${match}" ]; then
+    match="$(printf '%s\n' "${identities}" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+  fi
+  if [ -z "${match}" ]; then
+    match="$(printf '%s\n' "${identities}" | sed -n 's/^[[:space:]]*[0-9][0-9]*)[[:space:]]*[0-9A-F]\{40\}[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  fi
+  if [ -n "${match}" ]; then
+    printf '%s' "${match}"
+  else
+    printf '%s' "-"
+  fi
+}
 
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
@@ -83,7 +109,7 @@ cat > "${PLIST_PATH}" <<EOF
   <key>CFBundleExecutable</key>
   <string>nookim-app</string>
   <key>CFBundleIdentifier</key>
-  <string>com.nookim.desktop</string>
+  <string>${BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -105,6 +131,23 @@ cat > "${PLIST_PATH}" <<EOF
 EOF
 
 echo "[package-macos] Created app bundle: ${APP_BUNDLE}"
+
+if command -v codesign >/dev/null 2>&1; then
+  SIGN_IDENTITY="$(resolve_sign_identity)"
+  CODESIGN_ARGS=(--force --sign "${SIGN_IDENTITY}" --identifier "${BUNDLE_ID}")
+  if [ "${MACOS_ENABLE_TIMESTAMP:-0}" != "1" ]; then
+    CODESIGN_ARGS+=(--timestamp=none)
+  fi
+  if [ "${SIGN_IDENTITY}" = "-" ]; then
+    echo "[package-macos] Warning: no signing identity found; falling back to ad-hoc signature (rebuilds will reset macOS TCC/Keychain approvals)." >&2
+  else
+    echo "[package-macos] Signing app bundle with identity: ${SIGN_IDENTITY}"
+  fi
+  codesign "${CODESIGN_ARGS[@]}" "${APP_BUNDLE}"
+  codesign --verify --deep --strict "${APP_BUNDLE}"
+else
+  echo "[package-macos] Warning: 'codesign' not found on this host; skipping signature." >&2
+fi
 
 if [ "${CREATE_ZIP}" -eq 1 ]; then
   if command -v ditto >/dev/null 2>&1; then

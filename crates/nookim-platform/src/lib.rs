@@ -95,6 +95,32 @@ pub struct WindowRect {
     pub height: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DesktopEdge {
+    Left,
+    Right,
+}
+
+pub(crate) fn compute_edge_drawer_origin(
+    work_x: f64,
+    work_y: f64,
+    work_w: f64,
+    work_h: f64,
+    drawer_w: f64,
+    drawer_h: f64,
+    edge: DesktopEdge,
+) -> (f64, f64) {
+    let margin = 8.0;
+    let x = match edge {
+        DesktopEdge::Left => work_x,
+        DesktopEdge::Right => work_x + (work_w - drawer_w).max(0.0),
+    };
+    let min_y = work_y + margin;
+    let max_y = (work_y + work_h - drawer_h - margin).max(min_y);
+    let y = (work_y + (work_h - drawer_h) * 0.45).clamp(min_y, max_y);
+    (x.round(), y.round())
+}
+
 #[derive(Debug, Clone)]
 pub enum PlatformEvent {
     ToggleLauncher { frontmost: FrontmostWindowSnapshot },
@@ -505,6 +531,13 @@ pub(crate) trait PlatformParity {
     fn is_autostart_enabled() -> bool;
     fn set_autostart_enabled(enabled: bool) -> PlatformResult<()>;
     fn configure_floating_window(raw_window_id: isize);
+    fn configure_edge_drawer_window(
+        raw_window_id: isize,
+        edge: DesktopEdge,
+        width: f32,
+        height: f32,
+        visible: bool,
+    );
     fn show_and_focus_native_window(raw_window_id: isize, recenter: bool);
     fn hide_native_window(raw_window_id: isize, restore_target: Option<u64>);
     fn list_work_monitors() -> Vec<MonitorInfo>;
@@ -670,6 +703,17 @@ pub fn configure_floating_window(raw_window_id: isize) {
     ActivePlatform::configure_floating_window(raw_window_id);
 }
 
+/// 将无边框非激活浮窗贴合到主显示器工作区的左/右边缘并保持置顶。
+pub fn configure_edge_drawer_window(
+    raw_window_id: isize,
+    edge: DesktopEdge,
+    width: f32,
+    height: f32,
+    visible: bool,
+) {
+    ActivePlatform::configure_edge_drawer_window(raw_window_id, edge, width, height, visible);
+}
+
 /// 将原生浮窗定位并置顶获取焦点（recenter=true 时居中定位到鼠标所在屏幕上方黄金位）。
 pub fn show_and_focus_native_window(raw_window_id: isize, recenter: bool) {
     ActivePlatform::show_and_focus_native_window(raw_window_id, recenter);
@@ -770,5 +814,24 @@ pub fn create_platform_hal() -> Box<dyn PlatformHal> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Box::new(fallback::FallbackPlatformHal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_edge_drawer_origin_anchors_left_and_right_edges() {
+        let (rx, ry) = compute_edge_drawer_origin(0.0, 25.0, 1440.0, 875.0, 26.0, 108.0, DesktopEdge::Right);
+        assert_eq!(rx, 1414.0);
+        assert!((ry - (25.0_f64 + (875.0_f64 - 108.0_f64) * 0.45).round()).abs() < 0.01);
+
+        let (lx, ly) = compute_edge_drawer_origin(100.0, 0.0, 1920.0, 1040.0, 304.0, 440.0, DesktopEdge::Left);
+        assert_eq!(lx, 100.0);
+        assert!((ly - ((1040.0_f64 - 440.0_f64) * 0.45).round()).abs() < 0.01);
+
+        let (_cx, cy) = compute_edge_drawer_origin(0.0, 20.0, 800.0, 200.0, 300.0, 440.0, DesktopEdge::Right);
+        assert_eq!(cy, 28.0);
     }
 }

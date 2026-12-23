@@ -131,6 +131,9 @@ impl MacDaemonController {
         action_id: &str,
         spec: Option<&HotkeySpec>,
     ) -> HotkeyStartupStatus {
+        if is_on_main_thread() {
+            return perform_action_rebind_on_main(action_id.to_string(), spec.cloned());
+        }
         let (reply_tx, reply_rx) = mpsc::channel();
         let job = Box::new(ActionRebindJob {
             action_id: action_id.to_string(),
@@ -438,7 +441,16 @@ struct RebindJob {
     reply: mpsc::Sender<HotkeyStartupStatus>,
 }
 
+fn is_on_main_thread() -> bool {
+    // SAFETY: NSThread.isMainThread 为 Foundation 线程安全只读查询。
+    let is_main: Bool = unsafe { msg_send![class!(NSThread), isMainThread] };
+    is_main == Bool::YES
+}
+
 fn rebind_slot_on_main(slot_id: u32, spec: Option<HotkeySpec>) -> HotkeyStartupStatus {
+    if is_on_main_thread() {
+        return perform_slot_rebind_on_main(slot_id, spec);
+    }
     let (reply_tx, reply_rx) = mpsc::channel();
     let job = Box::new(RebindJob {
         slot_id,
@@ -458,23 +470,26 @@ fn rebind_slot_on_main(slot_id: u32, spec: Option<HotkeySpec>) -> HotkeyStartupS
         })
 }
 
-extern "C" fn run_rebind_on_main(ctx: *mut c_void) {
-    // SAFETY: ctx 来自 rebind_slot_on_main 的 Box::into_raw。
-    let job = unsafe { Box::from_raw(ctx.cast::<RebindJob>()) };
+fn perform_slot_rebind_on_main(slot_id: u32, spec: Option<HotkeySpec>) -> HotkeyStartupStatus {
     let Some(daemon) = MAC_DAEMON.get() else {
-        let _ = job.reply.send(HotkeyStartupStatus {
+        return HotkeyStartupStatus {
             active_hotkey: None,
             used_fallback: false,
             conflict_note: Some("macOS 守护未初始化".into()),
-        });
-        return;
+        };
     };
 
-    let (slot_mutex, item_mutex) = match job.slot_id {
+    let (slot_mutex, item_mutex) = match slot_id {
         HOTKEY_ID_LAUNCHER => (&daemon.launcher_ref, &daemon.menu_item_launcher),
         HOTKEY_ID_SCREENSHOT => (&daemon.screenshot_ref, &daemon.menu_item_screenshot),
         HOTKEY_ID_CLIPBOARD => (&daemon.clipboard_ref, &daemon.menu_item_clipboard),
-        _ => return,
+        _ => {
+            return HotkeyStartupStatus {
+                active_hotkey: None,
+                used_fallback: false,
+                conflict_note: Some("未知热键槽位".into()),
+            };
+        }
     };
 
     let prev_ptr = slot_mutex
@@ -494,7 +509,7 @@ extern "C" fn run_rebind_on_main(ctx: *mut c_void) {
         }
     }
 
-    let (status, active_spec_for_menu) = match &job.spec {
+    let (status, active_spec_for_menu) = match &spec {
         None => (
             HotkeyStartupStatus {
                 active_hotkey: None,
@@ -503,7 +518,7 @@ extern "C" fn run_rebind_on_main(ctx: *mut c_void) {
             },
             None,
         ),
-        Some(spec) => match register_single_carbon_hotkey(job.slot_id, spec) {
+        Some(spec) => match register_single_carbon_hotkey(slot_id, spec) {
             Ok(new_ref) => {
                 if let Ok(mut g) = slot_mutex.lock() {
                     g.0 = new_ref;
@@ -536,6 +551,13 @@ extern "C" fn run_rebind_on_main(ctx: *mut c_void) {
         }
     }
 
+    status
+}
+
+extern "C" fn run_rebind_on_main(ctx: *mut c_void) {
+    // SAFETY: ctx 来自 rebind_slot_on_main 的 Box::into_raw。
+    let job = unsafe { Box::from_raw(ctx.cast::<RebindJob>()) };
+    let status = perform_slot_rebind_on_main(job.slot_id, job.spec);
     let _ = job.reply.send(status);
 }
 
@@ -545,20 +567,20 @@ struct ActionRebindJob {
     reply: mpsc::Sender<HotkeyStartupStatus>,
 }
 
-extern "C" fn run_action_rebind_on_main(ctx: *mut c_void) {
-    // SAFETY: ctx 来自 rebind_action_hotkey 的 Box::into_raw。
-    let job = unsafe { Box::from_raw(ctx.cast::<ActionRebindJob>()) };
+fn perform_action_rebind_on_main(
+    action_id: String,
+    spec: Option<HotkeySpec>,
+) -> HotkeyStartupStatus {
     let Some(daemon) = MAC_DAEMON.get() else {
-        let _ = job.reply.send(HotkeyStartupStatus {
+        return HotkeyStartupStatus {
             active_hotkey: None,
             used_fallback: false,
             conflict_note: Some("macOS 守护未初始化".into()),
-        });
-        return;
+        };
     };
 
     let (slot_id, prev_ref) = if let Ok(mut map) = daemon.action_hotkeys.lock() {
-        if let Some((slot, ptr)) = map.remove(&job.action_id) {
+        if let Some((slot, ptr)) = map.remove(&action_id) {
             (slot, ptr.0)
         } else {
             let next = daemon
@@ -567,12 +589,11 @@ extern "C" fn run_action_rebind_on_main(ctx: *mut c_void) {
             (next, null_mut())
         }
     } else {
-        let _ = job.reply.send(HotkeyStartupStatus {
+        return HotkeyStartupStatus {
             active_hotkey: None,
             used_fallback: false,
             conflict_note: Some("动态热键表锁失败".into()),
-        });
-        return;
+        };
     };
 
     if !prev_ref.is_null() {
@@ -582,7 +603,7 @@ extern "C" fn run_action_rebind_on_main(ctx: *mut c_void) {
         }
     }
 
-    let status = match &job.spec {
+    match &spec {
         None => HotkeyStartupStatus {
             active_hotkey: None,
             used_fallback: false,
@@ -591,7 +612,7 @@ extern "C" fn run_action_rebind_on_main(ctx: *mut c_void) {
         Some(spec) => match register_single_carbon_hotkey(slot_id, spec) {
             Ok(new_ref) => {
                 if let Ok(mut map) = daemon.action_hotkeys.lock() {
-                    map.insert(job.action_id, (slot_id, SendPtr(new_ref)));
+                    map.insert(action_id, (slot_id, SendPtr(new_ref)));
                 }
                 HotkeyStartupStatus {
                     active_hotkey: Some(spec.display(true)),
@@ -601,7 +622,7 @@ extern "C" fn run_action_rebind_on_main(ctx: *mut c_void) {
             }
             Err(err) => {
                 if let Ok(mut map) = daemon.action_hotkeys.lock() {
-                    map.insert(job.action_id, (slot_id, SendPtr(null_mut())));
+                    map.insert(action_id, (slot_id, SendPtr(null_mut())));
                 }
                 HotkeyStartupStatus {
                     active_hotkey: None,
@@ -610,7 +631,13 @@ extern "C" fn run_action_rebind_on_main(ctx: *mut c_void) {
                 }
             }
         },
-    };
+    }
+}
+
+extern "C" fn run_action_rebind_on_main(ctx: *mut c_void) {
+    // SAFETY: ctx 来自 rebind_action_hotkey 的 Box::into_raw。
+    let job = unsafe { Box::from_raw(ctx.cast::<ActionRebindJob>()) };
+    let status = perform_action_rebind_on_main(job.action_id, job.spec);
     let _ = job.reply.send(status);
 }
 

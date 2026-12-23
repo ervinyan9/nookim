@@ -3913,6 +3913,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mod-lexicon"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "nookim-kernel",
+ "nookim-platform",
+ "nookim-sdk",
+ "pinyin",
+ "serde",
+ "serde_json",
+ "sysproxy",
+ "ureq",
+]
+
+[[package]]
 name = "mod-model-hub"
 version = "0.1.0"
 dependencies = [
@@ -4404,6 +4419,7 @@ dependencies = [
  "mod-clipboard",
  "mod-config-sync",
  "mod-launcher",
+ "mod-lexicon",
  "mod-model-hub",
  "mod-ocr-translate",
  "mod-peer-link",
@@ -4420,6 +4436,7 @@ dependencies = [
  "nookim-platform",
  "nookim-sdk",
  "nookim-shell",
+ "serde_json",
 ]
 
 [[package]]
@@ -4475,9 +4492,11 @@ dependencies = [
  "mod-clipboard",
  "mod-config-sync",
  "mod-launcher",
+ "mod-lexicon",
  "mod-model-hub",
  "mod-ocr-translate",
  "mod-peer-link",
+ "mod-proc",
  "mod-scratchpad",
  "mod-snippets",
  "mod-ssh",
@@ -4487,6 +4506,8 @@ dependencies = [
  "nookim-platform",
  "nookim-sdk",
  "raw-window-handle",
+ "serde",
+ "serde_json",
  "smallvec",
 ]
 

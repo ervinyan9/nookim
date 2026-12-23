@@ -139,6 +139,15 @@ impl crate::PlatformParity for FallbackPlatformHal {
 
     fn configure_floating_window(_raw_window_id: isize) {}
 
+    fn configure_edge_drawer_window(
+        _raw_window_id: isize,
+        _edge: crate::DesktopEdge,
+        _width: f32,
+        _height: f32,
+        _visible: bool,
+    ) {
+    }
+
     fn show_and_focus_native_window(_raw_window_id: isize, _recenter: bool) {}
 
     fn hide_native_window(_raw_window_id: isize, _restore_target: Option<u64>) {}

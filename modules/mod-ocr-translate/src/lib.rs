@@ -26,7 +26,7 @@ const MANIFEST: ModuleManifest = ModuleManifest {
     id: OCR_TRANSLATE_MODULE_ID,
     name: "本地识字与翻译",
     icon: "scan-text",
-    triggers: &["ocr", "识字", "tr", "翻译"],
+    triggers: &["ocr", "识字", "fy", "fanyi", "翻译"],
     capabilities: &[Capability::Ocr, Capability::Translate],
     required_permissions: &[],
     supported_os: SupportedOs::All,
@@ -175,7 +175,7 @@ impl NookimModule for OcrTranslateModule {
             }];
         }
 
-        if lower == "tr" || trimmed == "翻译" {
+        if lower == "fy" || lower == "fanyi" || trimmed == "翻译" {
             return vec![QueryHit {
                 module_id: OCR_TRANSLATE_MODULE_ID.into(),
                 id: "ocr_translate.open_tr".into(),
@@ -301,15 +301,17 @@ impl NookimModule for OcrTranslateModule {
     }
 }
 
-fn strip_translate_prefix(trimmed: &str) -> Option<&str> {
-    if let Some((prefix, rest)) = trimmed.split_at_checked(2)
-        && prefix.eq_ignore_ascii_case("tr")
-        && let Some(first) = rest.chars().next()
-        && first.is_whitespace()
-    {
-        let rest = rest.trim();
-        if !rest.is_empty() {
-            return Some(rest);
+pub fn strip_translate_prefix(trimmed: &str) -> Option<&str> {
+    for kw in ["fy", "fanyi"] {
+        if let Some((prefix, rest)) = trimmed.split_at_checked(kw.len())
+            && prefix.eq_ignore_ascii_case(kw)
+            && let Some(first) = rest.chars().next()
+            && first.is_whitespace()
+        {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
         }
     }
     if let Some(rest) = trimmed.strip_prefix("翻译") {
@@ -571,7 +573,7 @@ mod tests {
         assert!(m.default_enabled);
         assert!(!m.core_locked);
         assert_eq!(m.supported_os, SupportedOs::All);
-        assert_eq!(m.triggers, &["ocr", "识字", "tr", "翻译"]);
+        assert_eq!(m.triggers, &["ocr", "识字", "fy", "fanyi", "翻译"]);
 
         let ctx = test_ctx();
         let ocr_hits = module.query(&QueryContext {
@@ -587,19 +589,31 @@ mod tests {
         });
         assert_eq!(zh_ocr_hits.len(), 1);
 
-        let tr_hits = module.query(&QueryContext {
-            raw_input: "tr hello world".into(),
-            clipboard: None,
-        });
-        assert_eq!(tr_hits.len(), 1);
-        assert_eq!(tr_hits[0].primary_action.id, "translate_open");
+        for q in ["fy", "fanyi", "翻译"] {
+            let hits = module.query(&QueryContext {
+                raw_input: q.into(),
+                clipboard: None,
+            });
+            assert_eq!(hits.len(), 1, "expected entry hit for {q}");
+            assert_eq!(hits[0].primary_action.id, "open_surface");
+        }
 
-        let zh_tr_hits = module.query(&QueryContext {
-            raw_input: "翻译 你好世界".into(),
-            clipboard: None,
-        });
-        assert_eq!(zh_tr_hits.len(), 1);
-        assert_eq!(zh_tr_hits[0].primary_action.id, "translate_open");
+        for q in ["fy lexicon", "FY hello world", "fanyi hello world", "翻译 你好世界"] {
+            let hits = module.query(&QueryContext {
+                raw_input: q.into(),
+                clipboard: None,
+            });
+            assert_eq!(hits.len(), 1, "expected quick translate hit for {q}");
+            assert_eq!(hits[0].primary_action.id, "translate_open");
+        }
+
+        for q in ["tr", "tr hello world", "fanyile"] {
+            let hits = module.query(&QueryContext {
+                raw_input: q.into(),
+                clipboard: None,
+            });
+            assert!(hits.is_empty(), "expected no translate hit for {q}");
+        }
 
         let surface = module
             .open_surface(OCR_TRANSLATE_SURFACE_ID, None, &ctx)

@@ -344,14 +344,8 @@ impl NookimModule for SshModule {
 
     fn query(&self, input: &QueryContext) -> Vec<QueryHit> {
         let raw = input.raw_input.trim();
-        if raw.is_empty() || raw.starts_with('>') {
+        let Some(filter) = parse_ssh_prefix(raw) else {
             return Vec::new();
-        }
-
-        let (filter, prefix_boost) = if let Some(rest) = parse_ssh_prefix(raw) {
-            (rest, 300u32)
-        } else {
-            (raw, 0u32)
         };
 
         let Ok(mut state) = self.handle.state.lock() else {
@@ -362,7 +356,9 @@ impl NookimModule for SshModule {
         results.truncate(MAX_QUERY_HITS);
         results
             .into_iter()
-            .map(|(entry, score)| build_host_hit(self.manifest.id, &entry, score.saturating_add(prefix_boost)))
+            .map(|(entry, score)| {
+                build_host_hit(self.manifest.id, &entry, score.saturating_add(300))
+            })
             .collect()
     }
 
@@ -405,11 +401,11 @@ fn parse_ssh_prefix(raw: &str) -> Option<&str> {
     if raw.eq_ignore_ascii_case("ssh") {
         return Some("");
     }
-    if raw.len() > 4
-        && raw.is_char_boundary(4)
-        && raw[..4].eq_ignore_ascii_case("ssh ")
-    {
-        return Some(raw[4..].trim());
+    if raw.len() > 3 && raw.is_char_boundary(3) && raw[..3].eq_ignore_ascii_case("ssh") {
+        let rest = &raw[3..];
+        if rest.starts_with(char::is_whitespace) {
+            return Some(rest.trim());
+        }
     }
     None
 }
@@ -996,12 +992,14 @@ Host dev-box
             .collect();
         assert_eq!(secondary_ids, vec!["ssh.vscode", "ssh.copy", "ssh.probe"]);
 
-        let direct_hits = module.query(&QueryContext {
-            raw_input: "alpha".into(),
-            clipboard: None,
-        });
-        assert_eq!(direct_hits.len(), 1);
-        assert!(prefix_hits[0].score > direct_hits[0].score);
+        assert!(
+            module
+                .query(&QueryContext {
+                    raw_input: "alpha".into(),
+                    clipboard: None,
+                })
+                .is_empty()
+        );
 
         let ctx = test_ctx();
         match module
@@ -1039,5 +1037,59 @@ Host dev-box
                 .execute("ssh.connect", Payload::Text("alpha;id".into()), &ctx)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn query_requires_ssh_trigger_prefix() {
+        let dir = TempDir::new("trigger-prefix");
+        let cfg = dir.write(
+            "config",
+            r#"
+Host alpha
+    HostName 10.0.1.105
+    User ops
+
+Host node-105
+    HostName 192.168.10.5
+"#,
+        );
+        let (module, _handle) = SshModule::with_config_path(cfg);
+
+        for bare in ["", "   ", ">ssh", "10", "105", "alpha", "node-105", "sshalpha", "SSHnode-105"] {
+            assert!(
+                module
+                    .query(&QueryContext {
+                        raw_input: bare.into(),
+                        clipboard: None,
+                    })
+                    .is_empty(),
+                "expected empty hits for bare query {bare:?}"
+            );
+        }
+
+        for list_all in ["ssh", "SSH", "  ssh  ", "  SSH   "] {
+            let hits = module.query(&QueryContext {
+                raw_input: list_all.into(),
+                clipboard: None,
+            });
+            assert_eq!(hits.len(), 2, "expected all hosts for {list_all:?}");
+        }
+
+        for filtered in ["ssh 105", "SSH  105", "ssh\t105"] {
+            let hits = module.query(&QueryContext {
+                raw_input: filtered.into(),
+                clipboard: None,
+            });
+            assert!(!hits.is_empty(), "expected hits for {filtered:?}");
+            assert!(hits.iter().any(|h| h.title == "node-105"));
+            assert!(hits.iter().any(|h| h.title == "alpha"));
+        }
+
+        let alpha_hits = module.query(&QueryContext {
+            raw_input: "  SsH alpha  ".into(),
+            clipboard: None,
+        });
+        assert_eq!(alpha_hits.len(), 1);
+        assert_eq!(alpha_hits[0].title, "alpha");
     }
 }

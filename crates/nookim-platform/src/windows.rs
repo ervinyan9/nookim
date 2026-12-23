@@ -22,8 +22,8 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
-    MONITORINFOEXW, MonitorFromPoint,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY,
+    MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
 };
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
@@ -61,9 +61,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, FindWindowW, GWL_EXSTYLE, GetCursorPos,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     HWND_TOPMOST, IsHungAppWindow, IsWindow, IsZoomed, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::windows_daemon::{DAEMON_WINDOW_CLASS, clipboard_owner_hwnd, wake_message_id};
@@ -170,6 +170,104 @@ pub fn configure_floating_window(raw_hwnd: isize) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn configure_edge_drawer_window_win32(
+    raw_hwnd: isize,
+    edge: crate::DesktopEdge,
+    width: f32,
+    height: f32,
+    visible: bool,
+) {
+    let hwnd = raw_hwnd as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next_style = (ex_style | WS_EX_TOOLWINDOW as isize | WS_EX_NOACTIVATE as isize)
+            & !(WS_EX_APPWINDOW as isize);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
+
+        let corner_pref: u32 = DWMWCP_DONOTROUND as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&corner_pref as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let border_none: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&border_none as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        if !visible {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_HIDEWINDOW | SWP_NOACTIVATE,
+            );
+            return;
+        }
+
+        let mut hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if hmon.is_null() {
+            hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        }
+        let mut mi: MONITORINFOEXW = std::mem::zeroed();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        let (work_x, work_y, work_w, work_h) =
+            if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi.monitorInfo) != 0 {
+                let rc = mi.monitorInfo.rcWork;
+                (
+                    rc.left as f64,
+                    rc.top as f64,
+                    (rc.right - rc.left).max(1) as f64,
+                    (rc.bottom - rc.top).max(1) as f64,
+                )
+            } else {
+                (0.0, 0.0, 1920.0, 1080.0)
+            };
+
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let scale = if !hmon.is_null()
+            && GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
+        {
+            (dpi_x as f64 / 96.0).max(1.0)
+        } else {
+            let win_dpi = GetDpiForWindow(hwnd);
+            if win_dpi > 0 {
+                (win_dpi as f64 / 96.0).max(1.0)
+            } else {
+                1.0
+            }
+        };
+
+        let phys_w = (width.max(4.0) as f64 * scale).round();
+        let phys_h = (height.max(32.0) as f64 * scale)
+            .round()
+            .min((work_h - 16.0 * scale).max(64.0));
+        let (ox, oy) = crate::compute_edge_drawer_origin(
+            work_x, work_y, work_w, work_h, phys_w, phys_h, edge,
+        );
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            ox as i32,
+            oy as i32,
+            phys_w as i32,
+            phys_h as i32,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE,
         );
     }
 }
@@ -1364,6 +1462,16 @@ impl crate::PlatformParity for WindowsPlatformHal {
 
     fn configure_floating_window(raw_window_id: isize) {
         configure_floating_window(raw_window_id);
+    }
+
+    fn configure_edge_drawer_window(
+        raw_window_id: isize,
+        edge: crate::DesktopEdge,
+        width: f32,
+        height: f32,
+        visible: bool,
+    ) {
+        configure_edge_drawer_window_win32(raw_window_id, edge, width, height, visible);
     }
 
     fn show_and_focus_native_window(raw_window_id: isize, recenter: bool) {

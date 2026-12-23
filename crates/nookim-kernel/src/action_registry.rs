@@ -11,6 +11,7 @@ pub const ACTION_APP_QUIT: &str = "app.quit";
 pub const ACTION_SCRATCHPAD_OPEN: &str = "scratchpad.open";
 pub const ACTION_SNIPPETS_OPEN: &str = "snippets.open";
 pub const ACTION_STASH_OPEN: &str = "stash.open";
+pub const ACTION_LEXICON_OPEN: &str = "lexicon.open";
 
 pub const ACTION_WINDOW_LEFT_HALF: &str = "window.left_half";
 pub const ACTION_WINDOW_RIGHT_HALF: &str = "window.right_half";
@@ -112,8 +113,15 @@ impl ActionRegistry {
         });
         reg.register(ActionSpec {
             id: ACTION_STASH_OPEN.into(),
-            title: "打开暂存格".into(),
+            title: "展开侧边暂存格".into(),
             module_id: Some("builtin.stash".into()),
+            default_hotkey: None,
+            allow_global_hotkey: false,
+        });
+        reg.register(ActionSpec {
+            id: ACTION_LEXICON_OPEN.into(),
+            title: "打开术语簿".into(),
+            module_id: Some("builtin.lexicon".into()),
             default_hotkey: None,
             allow_global_hotkey: false,
         });

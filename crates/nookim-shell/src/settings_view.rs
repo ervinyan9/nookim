@@ -1,6 +1,11 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, svg,
+    AnimationExt, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, relative,
+    rgba, svg,
+};
+use mod_lexicon::{
+    GeminiKeySource, LexiconProvider, effective_provider_catalog,
+    effective_provider_default_model, effective_provider_enabled_models,
 };
 use mod_model_hub::{AssetStatus, ModelAssetId, ModelMirror};
 use mod_ssh::available_terminal_options;
@@ -8,121 +13,575 @@ use mod_window_mgr::WindowSnapAction;
 use nookim_kernel::{
     ACTION_CLIPBOARD_OPEN, ACTION_LAUNCHER_TOGGLE, ACTION_SCREENSHOT_CAPTURE, ModuleState,
 };
+#[cfg(target_os = "windows")]
 use nookim_platform::{KeymapRuntimeState, is_kanata_running};
+use nookim_sdk::{PermissionKind, PermissionState};
 
 use crate::assets::resolve_icon_path;
-use crate::theme::ThemeMode;
-use crate::window::{NookimWindow, SettingsTab};
+use crate::motion::NookimMotion;
+use crate::theme::{AppearanceMode, ThemeEntry};
+use crate::window::{
+    LexiconDirectField, LexiconSubTab, NookimWindow, SettingsDraftKind, SettingsInlineDraft,
+    SettingsTab, clamp_char_boundary,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonTone {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+const PASSWORD_MANAGER_PRESETS: &[&str] = &["1Password", "KeePassXC", "Bitwarden"];
+
+const DYNAMIC_SETTINGS_TABS: &[SettingsTab] = &[
+    SettingsTab::WindowSnap,
+    SettingsTab::Clipboard,
+    SettingsTab::Ssh,
+    SettingsTab::Lexicon,
+    SettingsTab::OcrTranslate,
+];
+
+struct SearchEntry {
+    tab: SettingsTab,
+    required_module: Option<&'static str>,
+    title: &'static str,
+    subtitle: &'static str,
+    keywords: &'static str,
+    open_config_dir: bool,
+}
+
+const SETTINGS_SEARCH_INDEX: &[SearchEntry] = &[
+    SearchEntry {
+        tab: SettingsTab::General,
+        required_module: None,
+        title: "外观与主题",
+        subtitle: "跟随系统、深色 / 浅色与 ~/.nookim 自定义主题",
+        keywords: "theme dark light system icon 主题 深色 浅色 跟随系统 外观 图标 烟熏 钛灰 亮银 曜石 暖纸",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        required_module: None,
+        title: "失焦自动收起",
+        subtitle: "点击外部窗口时隐藏桌角",
+        keywords: "blur hide 失焦 隐藏 自动收起",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        required_module: None,
+        title: "开机自动启动",
+        subtitle: "登录后常驻系统托盘",
+        keywords: "autostart startup boot 开机 自启 启动",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        required_module: None,
+        title: "本机应用索引",
+        subtitle: "查看数量并重新扫描",
+        keywords: "app index rescan 应用 扫描 索引",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::Hotkeys,
+        required_module: None,
+        title: "全局快捷键",
+        subtitle: "唤出桌角、截屏钉图与剪贴板热键",
+        keywords: "hotkey shortcut 快捷键 热键 截屏 唤出 剪贴板",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::Hotkeys,
+        required_module: None,
+        title: "Mac Command 键位",
+        subtitle: "Windows 端 Cmd 风格快捷键与排除名单",
+        keywords: "mac keymap cmd command 键位 排除",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::Catalog,
+        required_module: None,
+        title: "常用目录",
+        subtitle: "搜索并直达项目文件夹",
+        keywords: "workspace folder dir 目录 文件夹 项目",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::Catalog,
+        required_module: None,
+        title: "快捷网址",
+        subtitle: "关键词直达常用网站与搜索",
+        keywords: "quicklink url web 网址 链接 书签",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::WindowSnap,
+        required_module: Some("builtin.window_mgr"),
+        title: "窗口分屏与留缝",
+        subtitle: "分屏边距与 16 项布局热键",
+        keywords: "window snap gap 分屏 窗口 留缝 边距 左半屏 右半屏 最大化 居中",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::Clipboard,
+        required_module: Some("builtin.clipboard"),
+        title: "剪贴板与智能条",
+        subtitle: "30 秒快捷条、历史清理与隐私屏蔽",
+        keywords: "clipboard history privacy 剪贴板 隐私 屏蔽 1password keepass bitwarden",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::Ssh,
+        required_module: Some("builtin.ssh"),
+        title: "SSH 首选终端",
+        subtitle: "选择连接主机时打开的终端",
+        keywords: "ssh terminal 终端",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::Lexicon,
+        required_module: Some("builtin.lexicon"),
+        title: "术语簿与模型服务",
+        subtitle: "管理供应商、API Key、模型列表、熟区画像与词库数据",
+        keywords: "lexicon glossary gemini deepseek openai api key base url model catalog refresh 术语簿 词典 词库 反查 密钥 供应商 模型 模型列表 刷新 画像",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::OcrTranslate,
+        required_module: Some("builtin.ocr_translate"),
+        title: "识字与翻译引擎状态",
+        subtitle: "文字识别与离线翻译运行库检测",
+        keywords: "ocr translate engine 识字 翻译 引擎 运行库",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::OcrTranslate,
+        required_module: Some("builtin.ocr_translate"),
+        title: "模型下载与更新",
+        subtitle: "按需下载并校验 OCR / 翻译模型",
+        keywords: "model download 模型 下载 进度 删除",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::OcrTranslate,
+        required_module: Some("builtin.ocr_translate"),
+        title: "下载源与内存回收",
+        subtitle: "切换国内镜像源与空闲自动释放",
+        keywords: "mirror modelscope huggingface idle 镜像 源 回收 内存",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::SyncData,
+        required_module: Some("builtin.config_sync"),
+        title: "多设备同步",
+        subtitle: "无账号加密同步与快照回退",
+        keywords: "sync chain device snapshot 同步 设备 短语 快照 回退",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::SyncData,
+        required_module: None,
+        title: "备份与迁移",
+        subtitle: "导出或导入配置文件",
+        keywords: "export import backup 导出 导入 备份 迁移",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::Advanced,
+        required_module: None,
+        title: "功能模块开关",
+        subtitle: "按需启用或停用内置功能模块",
+        keywords: "module feature 模块 开关 插件 启用 停用",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::Advanced,
+        required_module: None,
+        title: "系统权限",
+        subtitle: "辅助功能与屏幕录制授权状态",
+        keywords: "permission accessibility screen 权限 辅助功能 录屏 屏幕录制",
+        open_config_dir: false,
+    },
+    SearchEntry {
+        tab: SettingsTab::Advanced,
+        required_module: None,
+        title: "配置目录与热重载",
+        subtitle: "~/.nookim 目录、Schema 与配置重载",
+        keywords: "config dir folder reload schema 配置 目录 文件夹 位置 重载 高级",
+        open_config_dir: false,
+    },
+];
 
 impl NookimWindow {
-    /// 统一设置中心（MasterDetail 重设计版）：
-    /// - 左侧 156px 克制导航栏；
-    /// - 右侧独立可滚动内容区：清晰页面抬头 + 分组内嵌卡片 + 1px 行间发丝分隔 + 实体胶囊开关与分段控件。
     pub(crate) fn render_settings_stage(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let is_searching = !self.query.trim().is_empty();
+
+        let make_nav_item = |tab: SettingsTab, cx: &mut Context<Self>| {
+            let is_sel = !is_searching && tab == self.settings_tab;
+            div()
+                .id(("set-nav", tab as usize))
+                .relative()
+                .w_full()
+                .min_w(px(0.0))
+                .h(px(28.0))
+                .flex_shrink_0()
+                .pl(px(12.0))
+                .pr(px(10.0))
+                .rounded(px(7.0))
+                .bg(if is_sel {
+                    t.selected_bg
+                } else {
+                    rgba(0x00000000)
+                })
+                .border_1()
+                .border_color(if is_sel {
+                    t.selected_border
+                } else {
+                    rgba(0x00000000)
+                })
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .overflow_hidden()
+                .cursor_pointer()
+                .hover(|s| s.bg(t.selected_bg))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let changed = this.settings_tab != tab || !this.query.is_empty();
+                    if !changed {
+                        return;
+                    }
+                    this.settings_tab = tab;
+                    if tab == SettingsTab::Lexicon {
+                        this.ensure_lexicon_key_loaded();
+                    }
+                    this.clear_settings_draft();
+                    this.recording_action_id = None;
+                    this.empty_subview_return_presses = 0;
+                    if !this.query.is_empty() {
+                        this.query.clear();
+                        this.marked_range = None;
+                    }
+                    window.notify_text_input_changed(&this.focus_handle);
+                    this.settings_tab_epoch = this.settings_tab_epoch.wrapping_add(1);
+                    cx.notify();
+                }))
+                .when(is_sel, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(7.0))
+                            .w(px(2.5))
+                            .h(px(14.0))
+                            .rounded(px(2.0))
+                            .bg(t.accent_metallic),
+                    )
+                })
+                .child(
+                    svg()
+                        .path(tab.icon_path())
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .text_color(if is_sel {
+                            t.accent_metallic
+                        } else {
+                            t.text_muted
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(if is_sel {
+                            t.text_primary
+                        } else {
+                            t.text_muted
+                        })
+                        .whitespace_nowrap()
+                        .child(tab.label()),
+                )
+                .into_any_element()
+        };
+
+        let make_nav_section = |label: &'static str, first: bool| {
+            div()
+                .px(px(10.0))
+                .when(!first, |el| el.mt(px(4.0)))
+                .pb(px(1.0))
+                .flex_shrink_0()
+                .text_size(px(10.0))
+                .text_color(t.text_muted)
+                .whitespace_nowrap()
+                .child(label)
+        };
+
+        let visible_dynamic_tabs: Vec<SettingsTab> = DYNAMIC_SETTINGS_TABS
+            .iter()
+            .copied()
+            .filter(|tab| {
+                tab.required_module_id()
+                    .is_none_or(|mid| self.is_module_active(mid))
+            })
+            .collect();
+
+        let mut nav_top = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(make_nav_section("通用", true))
+            .child(make_nav_item(SettingsTab::General, cx))
+            .child(make_nav_item(SettingsTab::Hotkeys, cx))
+            .child(make_nav_item(SettingsTab::Catalog, cx));
+
+        if !visible_dynamic_tabs.is_empty() {
+            nav_top = nav_top.child(make_nav_section("功能", false));
+            for tab in visible_dynamic_tabs {
+                nav_top = nav_top.child(make_nav_item(tab, cx));
+            }
+        }
+
+        nav_top = nav_top
+            .child(make_nav_section("系统", false))
+            .child(make_nav_item(SettingsTab::SyncData, cx))
+            .child(make_nav_item(SettingsTab::Advanced, cx));
+
         let nav = div()
-            .w(px(156.0))
+            .id("settings-nav-scroll")
+            .w(px(168.0))
+            .min_w(px(168.0))
+            .max_w(px(168.0))
             .h_full()
+            .flex_shrink_0()
+            .overflow_x_hidden()
+            .overflow_y_scroll()
             .px(px(10.0))
             .py(px(10.0))
             .border_r_1()
             .border_color(t.hairline)
             .flex()
             .flex_col()
-            .gap(px(3.0))
-            .children(
-                SettingsTab::visible_tabs()
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .map(|(idx, tab)| {
-                        let is_sel = tab == self.settings_tab;
-                        div()
-                            .id(("set-nav", idx))
-                            .h(px(34.0))
-                            .px(px(10.0))
-                            .rounded(px(7.0))
-                            .bg(if is_sel {
-                                t.selected_bg
-                            } else {
-                                gpui::rgba(0x00000000)
-                            })
-                            .flex()
-                            .items_center()
-                            .gap(px(9.0))
-                            .text_xs()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.settings_tab != tab {
-                                    this.settings_tab = tab;
-                                    this.stage_epoch = this.stage_epoch.wrapping_add(1);
-                                    this.recording_action_id = None;
-                                    this.empty_subview_return_presses = 0;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(
-                                svg()
-                                    .path(tab.icon_path())
-                                    .size(px(15.0))
-                                    .text_color(if is_sel {
-                                        t.accent_metallic
-                                    } else {
-                                        t.text_muted
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_color(if is_sel {
-                                        t.text_primary
-                                    } else {
-                                        t.text_muted
-                                    })
-                                    .child(tab.label()),
-                            )
-                    }),
-            );
+            .child(nav_top);
 
-        let detail = match self.settings_tab {
-            SettingsTab::General => self.render_settings_general(cx),
-            SettingsTab::Hotkeys => self.render_settings_hotkeys(cx),
-            SettingsTab::MacKeymap => self.render_settings_mac_keymap(cx),
-            SettingsTab::Clipboard => self.render_settings_clipboard(cx),
-            SettingsTab::LocalAi => self.render_settings_local_ai(cx),
-            SettingsTab::Catalog => self.render_settings_catalog(cx),
-            SettingsTab::Sync => self.render_settings_sync(cx),
-            SettingsTab::Modules => self.render_settings_modules_and_diag(cx),
+        let detail = if is_searching {
+            self.render_settings_search_results(cx)
+        } else {
+            match self.settings_tab {
+                SettingsTab::General => self.render_settings_general(cx),
+                SettingsTab::Hotkeys => self.render_settings_hotkeys(cx),
+                SettingsTab::Catalog => self.render_settings_catalog(cx),
+                SettingsTab::WindowSnap => self.render_settings_window_snap(cx),
+                SettingsTab::Clipboard => self.render_settings_clipboard(cx),
+                SettingsTab::Ssh => self.render_settings_ssh(cx),
+                SettingsTab::Lexicon => self.render_settings_lexicon(cx),
+                SettingsTab::OcrTranslate => self.render_settings_ocr_translate(cx),
+                SettingsTab::SyncData => self.render_settings_sync_data(cx),
+                SettingsTab::Advanced => self.render_settings_advanced(cx),
+            }
         };
 
+        let scroll_key = if is_searching {
+            99usize
+        } else {
+            self.settings_tab as usize
+        };
+
+        let animated_detail = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(detail)
+            .with_animation(
+                ("settings-tab-enter", self.settings_tab_epoch),
+                NookimMotion::tab_transition_animation(),
+                |el, v| el.opacity(0.68 + 0.32 * v).mt(px((1.0 - v) * 5.0)),
+            );
+
         div()
+            .w_full()
+            .min_w(px(0.0))
             .flex_1()
             .flex()
             .min_h(px(0.0))
+            .overflow_hidden()
             .child(nav)
             .child(
                 div()
-                    .id("settings-detail-scroll")
+                    .id(("settings-detail-scroll", scroll_key))
                     .flex_1()
+                    .min_w(px(0.0))
                     .h_full()
-                    .px(px(18.0))
-                    .py(px(14.0))
+                    .px(px(20.0))
+                    .py(px(16.0))
+                    .overflow_x_hidden()
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
-                    .child(detail),
+                    .child(animated_detail),
             )
             .into_any_element()
     }
 
-    fn render_page_header(&self, title: &'static str, subtitle: &'static str) -> AnyElement {
+    fn render_settings_search_results(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let q = self.query.trim().to_ascii_lowercase();
+        let raw_q = self.query.trim();
+        let matched: Vec<&SearchEntry> = SETTINGS_SEARCH_INDEX
+            .iter()
+            .filter(|e| {
+                e.required_module
+                    .is_none_or(|mid| self.is_module_active(mid))
+                    && (e.title.to_ascii_lowercase().contains(&q)
+                        || e.title.contains(raw_q)
+                        || e.subtitle.to_ascii_lowercase().contains(&q)
+                        || e.subtitle.contains(raw_q)
+                        || e.keywords.contains(&q)
+                        || e.keywords.contains(raw_q))
+            })
+            .collect();
+
+        if matched.is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(self.render_page_header("搜索设置", format!("未找到与「{raw_q}」相关的选项")))
+                .child(
+                    div()
+                        .py(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(t.text_muted)
+                        .child("试试搜索：主题、分屏、翻译、剪贴板、目录、权限"),
+                )
+                .into_any_element();
+        }
+
+        let rows: Vec<AnyElement> = matched
+            .into_iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let tab = entry.tab;
+                let open_dir = entry.open_config_dir;
+                let badge = tab.label();
+                div()
+                    .id(("set-search-hit", idx))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.selected_bg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if open_dir {
+                            this.open_config_directory(cx);
+                        } else {
+                            this.settings_tab = tab;
+                            if tab == SettingsTab::Lexicon {
+                                this.ensure_lexicon_key_loaded();
+                            }
+                            this.clear_settings_draft();
+                            this.query.clear();
+                            this.marked_range = None;
+                            window.notify_text_input_changed(&this.focus_handle);
+                            this.settings_tab_epoch = this.settings_tab_epoch.wrapping_add(1);
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                svg()
+                                    .path(if open_dir {
+                                        "icons/folder.svg"
+                                    } else {
+                                        tab.icon_path()
+                                    })
+                                    .size(px(15.0))
+                                    .text_color(t.accent_metallic),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(t.text_primary)
+                                            .child(entry.title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(t.text_muted)
+                                            .child(entry.subtitle),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(t.keycap_bg)
+                            .border_1()
+                            .border_color(t.keycap_border)
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .whitespace_nowrap()
+                            .child(if open_dir { "直达" } else { badge }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
         div()
             .flex()
             .flex_col()
-            .gap(px(3.0))
-            .child(div().text_size(px(14.0)).text_color(t.text_primary).child(title))
-            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(subtitle))
+            .gap(px(12.0))
+            .child(self.render_page_header("搜索结果", format!("找到 {} 项设置", rows.len())))
+            .child(self.render_grouped_card(rows))
+            .into_any_element()
+    }
+
+    fn render_page_header(
+        &self,
+        title: impl Into<SharedString>,
+        subtitle: impl Into<SharedString>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let sub: SharedString = subtitle.into();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(14.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child(title.into()),
+            )
+            .when(!sub.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted)
+                        .child(sub),
+                )
+            })
             .into_any_element()
     }
 
@@ -139,6 +598,8 @@ impl NookimWindow {
         let t = self.theme;
         let len = rows.len();
         let mut card = div()
+            .w_full()
+            .min_w(px(0.0))
             .rounded(px(9.0))
             .bg(t.elevated_bg)
             .border_1()
@@ -170,11 +631,12 @@ impl NookimWindow {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -189,6 +651,8 @@ impl NookimWindow {
                             div()
                                 .text_size(px(11.0))
                                 .text_color(t.text_muted)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .child(desc_str),
                         )
                     }),
@@ -197,7 +661,6 @@ impl NookimWindow {
             .into_any_element()
     }
 
-    /// 实体胶囊切换开关（34×18px 轨道 + 14×14px 实体圆钮，严格对齐 prototype.html Token）。
     fn render_toggle_switch(
         &self,
         id: impl Into<gpui::ElementId>,
@@ -233,37 +696,51 @@ impl NookimWindow {
             .into_any_element()
     }
 
-    fn render_pill_button(
+    fn render_button(
         &self,
         id: impl Into<gpui::ElementId>,
         label: impl Into<SharedString>,
-        danger: bool,
+        tone: ButtonTone,
         on_click: impl Fn(&mut Self, &gpui::ClickEvent, &mut gpui::Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let (bg, border, text_col) = match tone {
+            ButtonTone::Primary => (t.accent_metallic, t.accent_metallic, t.window_bg),
+            ButtonTone::Secondary => (t.keycap_bg, t.keycap_border, t.text_primary),
+            ButtonTone::Danger => (t.keycap_bg, t.keycap_border, t.signal_err),
+        };
         div()
             .id(id.into())
+            .h(px(26.0))
             .px(px(10.0))
-            .py(px(4.5))
             .rounded(px(6.0))
-            .bg(t.keycap_bg)
+            .bg(bg)
             .border_1()
-            .border_color(t.keycap_border)
+            .border_color(border)
+            .flex()
+            .items_center()
+            .justify_center()
             .text_size(px(11.5))
-            .text_color(if danger { t.signal_err } else { t.text_primary })
+            .text_color(text_col)
+            .whitespace_nowrap()
             .cursor_pointer()
             .on_click(cx.listener(on_click))
             .child(label.into())
             .into_any_element()
     }
 
-    fn render_settings_general(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_segmented<T: Copy + PartialEq + 'static>(
+        &self,
+        prefix: &'static str,
+        options: &[(T, &'static str)],
+        selected: T,
+        on_select: impl Fn(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = self.theme;
-        let is_dark = t.mode == ThemeMode::SmokedTitanium;
-        let app_count = self.runtime.launcher.app_count();
-
-        let theme_segmented = div()
+        let cb = std::rc::Rc::new(on_select);
+        div()
             .p(px(2.0))
             .rounded(px(7.0))
             .bg(t.window_bg)
@@ -272,583 +749,1180 @@ impl NookimWindow {
             .flex()
             .items_center()
             .gap(px(2.0))
-            .child(
+            .children(options.iter().enumerate().map(|(i, &(val, label))| {
+                let active = val == selected;
+                let cb_i = cb.clone();
                 div()
-                    .id("seg-theme-dark")
+                    .id((prefix, i))
+                    .h(px(22.0))
                     .px(px(9.0))
-                    .py(px(3.5))
-                    .rounded(px(5.0))
-                    .bg(if is_dark {
-                        t.keycap_bg
-                    } else {
-                        gpui::rgba(0x00000000)
-                    })
-                    .text_size(px(11.5))
-                    .text_color(if is_dark { t.text_primary } else { t.text_muted })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.theme.mode != ThemeMode::SmokedTitanium {
-                            this.toggle_theme(cx);
-                        }
-                    }))
-                    .child("烟熏钛灰"),
-            )
-            .child(
-                div()
-                    .id("seg-theme-light")
-                    .px(px(9.0))
-                    .py(px(3.5))
-                    .rounded(px(5.0))
-                    .bg(if !is_dark {
-                        t.keycap_bg
-                    } else {
-                        gpui::rgba(0x00000000)
-                    })
-                    .text_size(px(11.5))
-                    .text_color(if !is_dark { t.text_primary } else { t.text_muted })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.theme.mode != ThemeMode::AnodizedSilver {
-                            this.toggle_theme(cx);
-                        }
-                    }))
-                    .child("阳极亮银"),
-            )
-            .into_any_element();
-
-        let blur_switch = self.render_toggle_switch(
-            "sw-blur",
-            self.blur_to_hide,
-            |this, _, _, cx| this.toggle_blur_to_hide(cx),
-            cx,
-        );
-        let auto_switch = self.render_toggle_switch(
-            "sw-autostart",
-            self.autostart_enabled,
-            |this, _, _, cx| this.toggle_autostart(cx),
-            cx,
-        );
-        let rescan_btn = self.render_pill_button(
-            "btn-rescan-apps",
-            "重新扫描",
-            false,
-            |this, _, _, cx| this.rescan_apps(cx),
-            cx,
-        );
-
-        let gap_px = self
-            .runtime
-            .config
-            .lock()
-            .map(|c| c.shared.window_gap_px)
-            .unwrap_or(0);
-        let gap_segmented = div()
-            .p(px(2.0))
-            .rounded(px(7.0))
-            .bg(t.window_bg)
-            .border_1()
-            .border_color(t.hairline)
-            .flex()
-            .items_center()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .id("seg-gap-0")
-                    .px(px(9.0))
-                    .py(px(3.5))
-                    .rounded(px(5.0))
-                    .bg(if gap_px == 0 {
-                        t.keycap_bg
-                    } else {
-                        gpui::rgba(0x00000000)
-                    })
-                    .text_xs()
-                    .text_color(if gap_px == 0 {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_window_gap_px(0, cx);
-                    }))
-                    .child("0px 紧贴"),
-            )
-            .child(
-                div()
-                    .id("seg-gap-6")
-                    .px(px(9.0))
-                    .py(px(3.5))
-                    .rounded(px(5.0))
-                    .bg(if gap_px != 0 {
-                        t.keycap_bg
-                    } else {
-                        gpui::rgba(0x00000000)
-                    })
-                    .text_xs()
-                    .text_color(if gap_px != 0 {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_window_gap_px(6, cx);
-                    }))
-                    .child("6px 留缝"),
-            )
-            .into_any_element();
-
-        let is_macos = cfg!(target_os = "macos");
-        let ssh_opts = available_terminal_options(is_macos);
-        let current_ssh_term = self
-            .runtime
-            .config
-            .lock()
-            .ok()
-            .and_then(|c| c.platform.ssh_terminal_app.clone())
-            .unwrap_or_else(|| {
-                ssh_opts
-                    .first()
-                    .map(|(id, _)| (*id).to_string())
-                    .unwrap_or_default()
-            });
-        let ssh_term_row = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(4.0))
-            .children(ssh_opts.iter().enumerate().map(|(i, &(opt_id, label))| {
-                let active = current_ssh_term.eq_ignore_ascii_case(opt_id);
-                let opt_owned = opt_id.to_string();
-                div()
-                    .id(("ssh-term-opt", i))
-                    .px(px(8.0))
-                    .py(px(3.5))
                     .rounded(px(5.0))
                     .bg(if active {
-                        t.selected_bg
+                        t.elevated_bg
                     } else {
-                        t.keycap_bg
+                        rgba(0x00000000)
                     })
                     .border_1()
                     .border_color(if active {
                         t.selected_border
                     } else {
-                        t.keycap_border
+                        rgba(0x00000000)
                     })
+                    .flex()
+                    .items_center()
                     .text_size(px(11.0))
                     .text_color(if active {
                         t.text_primary
                     } else {
                         t.text_muted
                     })
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_ssh_terminal_app(Some(opt_owned.clone()), cx);
+                        cb_i(this, val, cx);
                     }))
                     .child(label)
             }))
-            .into_any_element();
+            .into_any_element()
+    }
+
+    fn render_inline_draft_box(
+        &self,
+        kind: SettingsDraftKind,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let draft = self.settings_inline_draft.as_ref()?;
+        if draft.kind != kind {
+            return None;
+        }
+        let t = self.theme;
+        let is_empty = draft.value.is_empty();
+
+        let input_content = if is_empty {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.accent_metallic)
+                        .child("▎"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted)
+                        .whitespace_nowrap()
+                        .child(placeholder),
+                )
+                .into_any_element()
+        } else if let Some(r) = &self.settings_draft_marked_range {
+            let s = clamp_char_boundary(&draft.value, r.start);
+            let e = clamp_char_boundary(&draft.value, r.end).max(s);
+            div()
+                .flex()
+                .items_center()
+                .text_size(px(11.5))
+                .text_color(t.text_primary)
+                .whitespace_nowrap()
+                .child(draft.value[..s].to_string())
+                .child(
+                    div()
+                        .border_b_1()
+                        .border_color(t.accent_metallic)
+                        .text_color(t.accent_metallic)
+                        .child(draft.value[s..e].to_string()),
+                )
+                .child(draft.value[e..].to_string())
+                .child(div().text_color(t.accent_metallic).child("▎"))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .text_size(px(11.5))
+                .text_color(t.text_primary)
+                .whitespace_nowrap()
+                .child(draft.value.clone())
+                .child(div().text_color(t.accent_metallic).child("▎"))
+                .into_any_element()
+        };
+
+        Some(
+            div()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(t.elevated_bg)
+                .border_1()
+                .border_color(t.accent_metallic)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id(("draft-input-box", kind as usize))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(28.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(t.window_bg)
+                        .border_1()
+                        .border_color(t.accent_metallic)
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .child(input_content),
+                        ),
+                )
+                .child(self.render_button(
+                    "draft-paste",
+                    "粘贴",
+                    ButtonTone::Secondary,
+                    |this, _, window, cx| {
+                        if let Some(item) = cx.read_from_clipboard()
+                            && let Some(text) = item.text()
+                            && let Some(draft) = this.settings_inline_draft.as_mut()
+                        {
+                            draft.value = text.trim().to_string();
+                            this.settings_draft_marked_range = None;
+                            window.focus(&this.focus_handle, cx);
+                            window.notify_text_input_changed(&this.focus_handle);
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+                .child(self.render_button(
+                    "draft-save",
+                    "保存",
+                    ButtonTone::Primary,
+                    |this, _, window, cx| {
+                        this.commit_settings_inline_draft(cx);
+                        window.notify_text_input_changed(&this.focus_handle);
+                    },
+                    cx,
+                ))
+                .child(self.render_button(
+                    "draft-cancel",
+                    "取消",
+                    ButtonTone::Secondary,
+                    |this, _, window, cx| {
+                        this.clear_settings_draft();
+                        window.notify_text_input_changed(&this.focus_handle);
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
+    fn render_theme_card(
+        &self,
+        id_prefix: &'static str,
+        idx: usize,
+        entry: &ThemeEntry,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let p = entry.palette;
+        let theme_id = entry.id.clone();
+        let is_dark = entry.is_dark;
+        let name: SharedString = entry.name.clone().into();
+        let is_custom = entry.is_custom;
 
         div()
+            .id((id_prefix, idx))
+            .flex_1()
+            .min_w(px(0.0))
+            .p(px(9.0))
+            .rounded(px(9.0))
+            .bg(if selected { t.selected_bg } else { t.elevated_bg })
+            .border_1()
+            .border_color(if selected {
+                t.accent_metallic
+            } else {
+                t.hairline
+            })
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_theme_id(&theme_id, is_dark, cx);
+            }))
+            .child(
+                div()
+                    .h(px(46.0))
+                    .rounded(px(6.0))
+                    .bg(p.window_bg)
+                    .border_1()
+                    .border_color(p.window_border)
+                    .p(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .h(px(10.0))
+                            .rounded(px(3.0))
+                            .bg(p.elevated_bg)
+                            .border_1()
+                            .border_color(p.hairline),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().w(px(10.0)).h(px(8.0)).rounded(px(2.0)).bg(p.accent_metallic))
+                            .child(div().flex_1().h(px(8.0)).rounded(px(2.0)).bg(p.keycap_bg)),
+                    )
+                    .child(div().h(px(6.0)).w(px(64.0)).rounded(px(2.0)).bg(p.footer_bg)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.text_primary)
+                                    .whitespace_nowrap()
+                                    .child(name),
+                            )
+                            .when(is_custom, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(t.text_muted)
+                                        .whitespace_nowrap()
+                                        .child("自定义"),
+                                )
+                            }),
+                    )
+                    .when(selected, |el| {
+                        el.child(
+                            svg()
+                                .path("icons/check.svg")
+                                .size(px(13.0))
+                                .flex_shrink_0()
+                                .text_color(t.accent_metallic),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_theme_grid(
+        &self,
+        id_prefix: &'static str,
+        entries: Vec<&ThemeEntry>,
+        selected_id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rows = Vec::new();
+        for (chunk_idx, pair) in entries.chunks(2).enumerate() {
+            let mut row = div().w_full().min_w(px(0.0)).flex().gap(px(10.0));
+            for (sub, entry) in pair.iter().enumerate() {
+                let is_sel = entry.id == selected_id;
+                row = row.child(self.render_theme_card(
+                    id_prefix,
+                    chunk_idx * 2 + sub,
+                    entry,
+                    is_sel,
+                    cx,
+                ));
+            }
+            if pair.len() == 1 {
+                row = row.child(div().flex_1());
+            }
+            rows.push(row);
+        }
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn render_settings_general(&self, cx: &mut Context<Self>) -> AnyElement {
+        let app_count = self.runtime.launcher.app_count();
+
+        let mode_row = self.render_grouped_card(vec![self.render_setting_row(
+            "外观模式",
+            "",
+            self.render_segmented(
+                "seg-appearance-mode",
+                &[
+                    (AppearanceMode::System, "跟随系统"),
+                    (AppearanceMode::Dark, "深色"),
+                    (AppearanceMode::Light, "浅色"),
+                ],
+                self.appearance_mode,
+                |this, m, cx| this.set_appearance_mode(m, cx),
+                cx,
+            ),
+        )]);
+
+        let dark_entries = self.theme_registry.dark_entries();
+        let light_entries = self.theme_registry.light_entries();
+
+        let mut col = div()
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(self.render_page_header("通用", "外观材质、浮窗行为与本机应用索引"))
+            .child(self.render_page_header("外观与常规", ""))
+            .child(mode_row);
+
+        match self.appearance_mode {
+            AppearanceMode::System => {
+                col = col
+                    .child(self.render_group_label("深色主题"))
+                    .child(self.render_theme_grid(
+                        "card-theme-dark",
+                        dark_entries,
+                        &self.dark_theme_id,
+                        cx,
+                    ))
+                    .child(self.render_group_label("浅色主题"))
+                    .child(self.render_theme_grid(
+                        "card-theme-light",
+                        light_entries,
+                        &self.light_theme_id,
+                        cx,
+                    ));
+            }
+            AppearanceMode::Dark => {
+                col = col
+                    .child(self.render_group_label("深色主题"))
+                    .child(self.render_theme_grid(
+                        "card-theme-dark",
+                        dark_entries,
+                        &self.dark_theme_id,
+                        cx,
+                    ));
+            }
+            AppearanceMode::Light => {
+                col = col
+                    .child(self.render_group_label("浅色主题"))
+                    .child(self.render_theme_grid(
+                        "card-theme-light",
+                        light_entries,
+                        &self.light_theme_id,
+                        cx,
+                    ));
+            }
+        }
+
+        col.child(self.render_group_label("常规"))
             .child(self.render_grouped_card(vec![
-                self.render_setting_row("外观主题", "双端共享偏好，实时生效", theme_segmented),
                 self.render_setting_row(
                     "失焦自动收起",
-                    "点击外部窗口时平滑隐藏桌角",
-                    blur_switch,
+                    "",
+                    self.render_toggle_switch(
+                        "sw-blur",
+                        self.blur_to_hide,
+                        |this, _, _, cx| this.toggle_blur_to_hide(cx),
+                        cx,
+                    ),
                 ),
                 self.render_setting_row(
                     "开机自动启动",
-                    "以普通用户权限（asInvoker）常驻托盘",
-                    auto_switch,
-                ),
-            ]))
-            .child(self.render_group_label("窗口分屏与 SSH"))
-            .child(self.render_grouped_card(vec![
-                self.render_setting_row(
-                    "分屏边距",
-                    "外沿与相邻窗口中缝的对称像素留白",
-                    gap_segmented,
+                    "",
+                    self.render_toggle_switch(
+                        "sw-autostart",
+                        self.autostart_enabled,
+                        |this, _, _, cx| this.toggle_autostart(cx),
+                        cx,
+                    ),
                 ),
                 self.render_setting_row(
-                    "SSH 首选终端",
-                    "只读 ~/.ssh/config，从不读取私钥正文",
-                    ssh_term_row,
+                    format!("已索引 {app_count} 个应用"),
+                    "",
+                    self.render_button(
+                        "btn-rescan-apps",
+                        "重新扫描",
+                        ButtonTone::Secondary,
+                        |this, _, _, cx| this.rescan_apps(cx),
+                        cx,
+                    ),
                 ),
             ]))
-            .child(self.render_group_label("启动器索引"))
-            .child(self.render_grouped_card(vec![self.render_setting_row(
-                format!("已收录 {app_count} 个本机应用"),
-                "已开启 OS 级实时目录监听，新装软件 1 秒内自动同步并提取彩色图标",
-                rescan_btn,
-            )]))
             .into_any_element()
+    }
+
+    fn render_hotkey_chip_row(
+        &self,
+        id_prefix: &'static str,
+        idx: usize,
+        title: &'static str,
+        action_id: &'static str,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let is_macos = cfg!(target_os = "macos");
+        let recording = self.recording_action_id.as_deref() == Some(action_id);
+        let (label, has_binding, conflict) = self
+            .runtime
+            .hotkeys
+            .lock()
+            .ok()
+            .and_then(|r| {
+                r.get(action_id).map(|e| {
+                    let lbl = e
+                        .binding
+                        .as_ref()
+                        .map(|b| b.display(is_macos))
+                        .unwrap_or_else(|| "未绑定".into());
+                    let has = e.binding.is_some();
+                    let note = match &e.state {
+                        nookim_sdk::HotkeyRegistrationState::Conflict(c) => Some(c.summary()),
+                        _ => None,
+                    };
+                    (lbl, has, note)
+                })
+            })
+            .unwrap_or_else(|| ("未绑定".into(), false, None));
+
+        let chip = div()
+            .id((id_prefix, idx))
+            .h(px(26.0))
+            .px(px(9.0))
+            .rounded(px(6.0))
+            .bg(if recording {
+                t.accent_metallic
+            } else {
+                t.keycap_bg
+            })
+            .border_1()
+            .border_color(if recording {
+                t.accent_metallic
+            } else if conflict.is_some() {
+                t.signal_err
+            } else {
+                t.keycap_border
+            })
+            .flex()
+            .items_center()
+            .text_size(px(11.0))
+            .text_color(if recording {
+                t.window_bg
+            } else if has_binding {
+                t.text_primary
+            } else {
+                t.text_muted
+            })
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_hotkey_recording(action_id, cx);
+            }))
+            .child(if recording {
+                "按组合键…".to_string()
+            } else {
+                label
+            });
+
+        let clear_btn = has_binding.then(|| {
+            div()
+                .id((id_prefix, idx + 100))
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(t.selected_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.clear_hotkey(action_id, cx);
+                }))
+                .child(svg().path("icons/x.svg").size(px(11.0)).text_color(t.text_muted))
+        });
+
+        let right = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(chip)
+            .when_some(clear_btn, |el, b| el.child(b))
+            .when(!compact, |el| {
+                el.child(self.render_button(
+                    (id_prefix, idx + 200),
+                    "默认",
+                    ButtonTone::Secondary,
+                    move |this, _, _, cx| this.reset_hotkey_default(action_id, cx),
+                    cx,
+                ))
+            })
+            .into_any_element();
+
+        if compact {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(t.elevated_bg)
+                .border_1()
+                .border_color(if conflict.is_some() {
+                    t.signal_err
+                } else {
+                    t.hairline
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(t.text_primary)
+                        .whitespace_nowrap()
+                        .child(title),
+                )
+                .child(right)
+                .into_any_element()
+        } else {
+            self.render_setting_row(
+                title,
+                conflict.unwrap_or_default(),
+                right,
+            )
+        }
     }
 
     fn render_settings_hotkeys(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let is_macos = cfg!(target_os = "macos");
-        let hk_status = self.runtime.daemon.hotkey_status();
-        let active_hk = hk_status.active_hotkey.unwrap_or_else(|| "未绑定".into());
-        let conflict_note = hk_status.conflict_note;
-        let recording_launcher = self.recording_action_id.as_deref() == Some(ACTION_LAUNCHER_TOGGLE);
-        let recording_screenshot =
-            self.recording_action_id.as_deref() == Some(ACTION_SCREENSHOT_CAPTURE);
-        let recording_clip = self.recording_action_id.as_deref() == Some(ACTION_CLIPBOARD_OPEN);
-        let shot_status = self.runtime.daemon.screenshot_hotkey_status();
-        let active_shot_hk = shot_status
-            .active_hotkey
-            .unwrap_or_else(|| "未绑定".into());
-
-        let configured_launcher = self
-            .runtime
-            .hotkeys
-            .lock()
-            .ok()
-            .and_then(|r| {
-                r.get(ACTION_LAUNCHER_TOGGLE)
-                    .and_then(|e| e.binding.as_ref().map(|b| b.display(is_macos)))
-            })
-            .unwrap_or_else(|| "未绑定".into());
-
-        let configured_screenshot = self
-            .runtime
-            .hotkeys
-            .lock()
-            .ok()
-            .and_then(|r| {
-                r.get(ACTION_SCREENSHOT_CAPTURE)
-                    .and_then(|e| e.binding.as_ref().map(|b| b.display(is_macos)))
-            })
-            .unwrap_or_else(|| "未绑定".into());
-
-        let configured_clip = self
-            .runtime
-            .hotkeys
-            .lock()
-            .ok()
-            .and_then(|r| {
-                r.get(ACTION_CLIPBOARD_OPEN)
-                    .and_then(|e| e.binding.as_ref().map(|b| b.display(is_macos)))
-            })
-            .unwrap_or_else(|| "未绑定".into());
-
-        let launcher_ctrl = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .id("btn-rec-launcher")
-                    .px(px(10.0))
-                    .py(px(4.5))
-                    .rounded(px(6.0))
-                    .bg(if recording_launcher {
-                        t.selected_bg
-                    } else {
-                        t.keycap_bg
-                    })
-                    .border_1()
-                    .border_color(if recording_launcher {
-                        t.accent_metallic
-                    } else {
-                        t.keycap_border
-                    })
-                    .text_size(px(11.5))
-                    .text_color(t.text_primary)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_hotkey_recording(ACTION_LAUNCHER_TOGGLE, cx);
-                    }))
-                    .child(if recording_launcher {
-                        "按下新组合键…".to_string()
-                    } else {
-                        active_hk.clone()
-                    }),
-            )
-            .child(self.render_pill_button(
-                "btn-hk-reset-l",
-                "默认",
+        let conflict_note = self.runtime.daemon.hotkey_status().conflict_note;
+        let mut core_rows = vec![self.render_hotkey_chip_row(
+            "core-hk",
+            0,
+            "唤出 / 隐藏桌角",
+            ACTION_LAUNCHER_TOGGLE,
+            false,
+            cx,
+        )];
+        if self.is_module_active("builtin.screenshot") {
+            core_rows.push(self.render_hotkey_chip_row(
+                "core-hk",
+                1,
+                "框选截屏与钉图",
+                ACTION_SCREENSHOT_CAPTURE,
                 false,
-                |this, _, _, cx| this.reset_hotkey_default(ACTION_LAUNCHER_TOGGLE, cx),
                 cx,
-            ))
-            .child(self.render_pill_button(
-                "btn-hk-clear-l",
-                "清除",
+            ));
+        }
+        if self.is_module_active("builtin.clipboard") {
+            core_rows.push(self.render_hotkey_chip_row(
+                "core-hk",
+                2,
+                "打开剪贴板历史",
+                ACTION_CLIPBOARD_OPEN,
                 false,
-                |this, _, _, cx| this.clear_hotkey(ACTION_LAUNCHER_TOGGLE, cx),
                 cx,
-            ))
-            .into_any_element();
+            ));
+        }
 
-        let screenshot_ctrl = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .id("btn-rec-screenshot")
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(if recording_screenshot {
-                        t.accent_metallic
-                    } else {
-                        t.keycap_bg
-                    })
-                    .border_1()
-                    .border_color(if recording_screenshot {
-                        t.accent_metallic
-                    } else {
-                        t.keycap_border
-                    })
-                    .flex()
-                    .items_center()
-                    .text_size(px(11.5))
-                    .text_color(if recording_screenshot {
-                        t.window_bg
-                    } else {
-                        t.text_primary
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_hotkey_recording(ACTION_SCREENSHOT_CAPTURE, cx);
-                    }))
-                    .child(if recording_screenshot {
-                        "按下新组合键…".to_string()
-                    } else {
-                        active_shot_hk.clone()
-                    }),
-            )
-            .child(self.render_pill_button(
-                "btn-hk-reset-s",
-                "默认",
-                false,
-                |this, _, _, cx| this.reset_hotkey_default(ACTION_SCREENSHOT_CAPTURE, cx),
-                cx,
-            ))
-            .child(self.render_pill_button(
-                "btn-hk-clear-s",
-                "清除",
-                false,
-                |this, _, _, cx| this.clear_hotkey(ACTION_SCREENSHOT_CAPTURE, cx),
-                cx,
-            ))
-            .into_any_element();
-
-        let clip_ctrl = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .id("btn-rec-clip")
-                    .px(px(10.0))
-                    .py(px(4.5))
-                    .rounded(px(6.0))
-                    .bg(if recording_clip {
-                        t.selected_bg
-                    } else {
-                        t.keycap_bg
-                    })
-                    .border_1()
-                    .border_color(if recording_clip {
-                        t.accent_metallic
-                    } else {
-                        t.keycap_border
-                    })
-                    .text_size(px(11.5))
-                    .text_color(t.text_primary)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_hotkey_recording(ACTION_CLIPBOARD_OPEN, cx);
-                    }))
-                    .child(if recording_clip {
-                        "按下新组合键…".to_string()
-                    } else {
-                        configured_clip
-                    }),
-            )
-            .child(self.render_pill_button(
-                "btn-hk-reset-c",
-                "默认",
-                false,
-                |this, _, _, cx| this.reset_hotkey_default(ACTION_CLIPBOARD_OPEN, cx),
-                cx,
-            ))
-            .into_any_element();
-
-        div()
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+        let mut col = div()
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(self.render_page_header(
-                "快捷键",
-                "点击键帽进入录制态；实时拦截内部、系统保留、外部占用及 Mac 键位层冲突",
-            ))
-            .when_some(conflict_note, |col, note| {
-                col.child(
+            .child(self.render_page_header("快捷键", ""))
+            .when_some(conflict_note, |c, note| {
+                c.child(
                     div()
                         .px(px(12.0))
-                        .py(px(9.0))
+                        .py(px(8.0))
                         .rounded(px(8.0))
-                        .bg(t.selected_bg)
+                        .bg(t.elevated_bg)
+                        .border_1()
+                        .border_color(t.signal_err)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(11.5))
+                        .child(
+                            svg()
+                                .path("icons/alert-triangle.svg")
+                                .size(px(14.0))
+                                .text_color(t.signal_err),
+                        )
+                        .child(div().text_color(t.text_primary).child(note)),
+                )
+            })
+            .child(self.render_group_label("全局快捷键"))
+            .child(self.render_grouped_card(core_rows));
+
+        #[cfg(target_os = "windows")]
+        {
+            col = col.child(self.render_windows_mac_keymap_section(cx));
+        }
+
+        col.into_any_element()
+    }
+
+    fn render_window_snap_diagram(&self, act: WindowSnapAction, gap_px: u32) -> AnyElement {
+        let t = self.theme;
+        match act {
+            WindowSnapAction::PrevDisplay | WindowSnapAction::NextDisplay => {
+                let is_prev = matches!(act, WindowSnapAction::PrevDisplay);
+                let make_screen = |filled: bool| {
+                    div()
+                        .w(px(15.0))
+                        .h(px(13.0))
+                        .flex_shrink_0()
+                        .rounded(px(3.0))
+                        .bg(t.window_bg)
+                        .border_1()
+                        .border_color(t.keycap_border)
+                        .p(px(2.0))
+                        .when(filled, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .h_full()
+                                    .rounded(px(1.5))
+                                    .bg(t.accent_metallic),
+                            )
+                        })
+                };
+                div()
+                    .w(px(40.0))
+                    .h(px(26.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(make_screen(is_prev))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.0))
+                            .text_color(t.text_muted)
+                            .child(if is_prev { "←" } else { "→" }),
+                    )
+                    .child(make_screen(!is_prev))
+                    .into_any_element()
+            }
+            WindowSnapAction::Restore => div()
+                .w(px(40.0))
+                .h(px(26.0))
+                .flex_shrink_0()
+                .rounded(px(4.5))
+                .bg(t.window_bg)
+                .border_1()
+                .border_color(t.keycap_border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .path("icons/undo.svg")
+                        .size(px(12.0))
+                        .text_color(t.accent_metallic),
+                )
+                .into_any_element(),
+            _ => {
+                let pad = if gap_px == 0 { px(2.0) } else { px(3.5) };
+                let mut canvas = div().relative().w_full().h_full();
+
+                match act {
+                    WindowSnapAction::TopLeft
+                    | WindowSnapAction::TopRight
+                    | WindowSnapAction::BottomLeft
+                    | WindowSnapAction::BottomRight => {
+                        canvas = canvas
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.0))
+                                    .right(px(0.0))
+                                    .top(relative(0.5))
+                                    .h(px(1.0))
+                                    .bg(t.hairline),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .bottom(px(0.0))
+                                    .left(relative(0.5))
+                                    .w(px(1.0))
+                                    .bg(t.hairline),
+                            );
+                    }
+                    WindowSnapAction::FirstThird
+                    | WindowSnapAction::CenterThird
+                    | WindowSnapAction::LastThird => {
+                        canvas = canvas
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .bottom(px(0.0))
+                                    .left(relative(1.0 / 3.0))
+                                    .w(px(1.0))
+                                    .bg(t.hairline),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .bottom(px(0.0))
+                                    .left(relative(2.0 / 3.0))
+                                    .w(px(1.0))
+                                    .bg(t.hairline),
+                            );
+                    }
+                    _ => {}
+                }
+
+                let block = div().absolute().rounded(px(2.0)).bg(t.accent_metallic);
+                let positioned = match act {
+                    WindowSnapAction::LeftHalf => {
+                        block.left(px(0.0)).top(px(0.0)).w(relative(0.49)).h_full()
+                    }
+                    WindowSnapAction::RightHalf => block
+                        .right(px(0.0))
+                        .top(px(0.0))
+                        .w(relative(0.49))
+                        .h_full(),
+                    WindowSnapAction::TopHalf => {
+                        block.left(px(0.0)).top(px(0.0)).w_full().h(relative(0.48))
+                    }
+                    WindowSnapAction::BottomHalf => block
+                        .left(px(0.0))
+                        .bottom(px(0.0))
+                        .w_full()
+                        .h(relative(0.48)),
+                    WindowSnapAction::Maximize => block.left(px(0.0)).top(px(0.0)).w_full().h_full(),
+                    WindowSnapAction::Center => block
+                        .left(relative(0.20))
+                        .top(relative(0.18))
+                        .w(relative(0.60))
+                        .h(relative(0.64)),
+                    WindowSnapAction::TopLeft => block
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .w(relative(0.48))
+                        .h(relative(0.47)),
+                    WindowSnapAction::TopRight => block
+                        .right(px(0.0))
+                        .top(px(0.0))
+                        .w(relative(0.48))
+                        .h(relative(0.47)),
+                    WindowSnapAction::BottomLeft => block
+                        .left(px(0.0))
+                        .bottom(px(0.0))
+                        .w(relative(0.48))
+                        .h(relative(0.47)),
+                    WindowSnapAction::BottomRight => block
+                        .right(px(0.0))
+                        .bottom(px(0.0))
+                        .w(relative(0.48))
+                        .h(relative(0.47)),
+                    WindowSnapAction::FirstThird => {
+                        block.left(px(0.0)).top(px(0.0)).w(relative(0.32)).h_full()
+                    }
+                    WindowSnapAction::CenterThird => block
+                        .left(relative(0.34))
+                        .top(px(0.0))
+                        .w(relative(0.32))
+                        .h_full(),
+                    WindowSnapAction::LastThird => block
+                        .right(px(0.0))
+                        .top(px(0.0))
+                        .w(relative(0.32))
+                        .h_full(),
+                    WindowSnapAction::PrevDisplay
+                    | WindowSnapAction::NextDisplay
+                    | WindowSnapAction::Restore => unreachable!(),
+                };
+
+                div()
+                    .w(px(40.0))
+                    .h(px(26.0))
+                    .flex_shrink_0()
+                    .rounded(px(4.5))
+                    .bg(t.window_bg)
+                    .border_1()
+                    .border_color(t.keycap_border)
+                    .p(pad)
+                    .child(canvas.child(positioned))
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_window_snap_tile(
+        &self,
+        idx: usize,
+        act: WindowSnapAction,
+        gap_px: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let action_id = act.action_id();
+        let is_macos = cfg!(target_os = "macos");
+        let recording = self.recording_action_id.as_deref() == Some(action_id);
+        let (label, has_binding, has_conflict) = self
+            .runtime
+            .hotkeys
+            .lock()
+            .ok()
+            .and_then(|r| {
+                r.get(action_id).map(|e| {
+                    let lbl = e
+                        .binding
+                        .as_ref()
+                        .map(|b| b.display(is_macos))
+                        .unwrap_or_else(|| "未绑定".into());
+                    let has = e.binding.is_some();
+                    let conflict =
+                        matches!(e.state, nookim_sdk::HotkeyRegistrationState::Conflict(_));
+                    (lbl, has, conflict)
+                })
+            })
+            .unwrap_or_else(|| ("未绑定".into(), false, false));
+
+        let chip = div()
+            .id(("snap-hk", idx))
+            .h(px(26.0))
+            .px(px(9.0))
+            .rounded(px(6.0))
+            .bg(if recording {
+                t.accent_metallic
+            } else {
+                t.keycap_bg
+            })
+            .border_1()
+            .border_color(if recording {
+                t.accent_metallic
+            } else {
+                t.keycap_border
+            })
+            .flex()
+            .items_center()
+            .text_size(px(11.0))
+            .text_color(if recording {
+                t.window_bg
+            } else if has_binding {
+                t.text_primary
+            } else {
+                t.text_muted
+            })
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_hotkey_recording(action_id, cx);
+            }))
+            .child(if recording {
+                "按组合键…".to_string()
+            } else {
+                label
+            });
+
+        let clear_btn = has_binding.then(|| {
+            div()
+                .id(("snap-hk-clear", idx))
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(t.selected_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.clear_hotkey(action_id, cx);
+                }))
+                .child(
+                    svg()
+                        .path("icons/x.svg")
+                        .size(px(11.0))
+                        .text_color(t.text_muted),
+                )
+        });
+
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h(px(44.0))
+            .px(px(12.0))
+            .rounded(px(8.0))
+            .bg(t.elevated_bg)
+            .border_1()
+            .border_color(t.hairline)
+            .hover(|s| s.border_color(t.keycap_border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(self.render_window_snap_diagram(act, gap_px))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .when(has_conflict, |el| {
+                        el.child(
+                            div()
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .flex_shrink_0()
+                                .rounded(px(99.0))
+                                .bg(t.signal_err),
+                        )
+                    })
+                    .child(chip)
+                    .when_some(clear_btn, |el, b| el.child(b)),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_window_snap(&self, cx: &mut Context<Self>) -> AnyElement {
+        const SNAP_GROUPS: &[(&str, &[WindowSnapAction])] = &[
+            (
+                "半屏与全屏",
+                &[
+                    WindowSnapAction::LeftHalf,
+                    WindowSnapAction::RightHalf,
+                    WindowSnapAction::TopHalf,
+                    WindowSnapAction::BottomHalf,
+                    WindowSnapAction::Maximize,
+                    WindowSnapAction::Center,
+                ],
+            ),
+            (
+                "四分屏",
+                &[
+                    WindowSnapAction::TopLeft,
+                    WindowSnapAction::TopRight,
+                    WindowSnapAction::BottomLeft,
+                    WindowSnapAction::BottomRight,
+                ],
+            ),
+            (
+                "三分屏",
+                &[
+                    WindowSnapAction::FirstThird,
+                    WindowSnapAction::CenterThird,
+                    WindowSnapAction::LastThird,
+                ],
+            ),
+            (
+                "显示器与还原",
+                &[
+                    WindowSnapAction::PrevDisplay,
+                    WindowSnapAction::NextDisplay,
+                    WindowSnapAction::Restore,
+                ],
+            ),
+        ];
+
+        let t = self.theme;
+        let gap_px = self
+            .runtime
+            .config
+            .lock()
+            .map(|c| c.shared.window_gap_px)
+            .unwrap_or(0);
+        let gap_val = if gap_px == 0 { 0u32 } else { 6u32 };
+
+        let has_any_conflict = self.runtime.hotkeys.lock().ok().is_some_and(|r| {
+            WindowSnapAction::ALL.iter().any(|act| {
+                r.get(act.action_id()).is_some_and(|e| {
+                    matches!(e.state, nookim_sdk::HotkeyRegistrationState::Conflict(_))
+                })
+            })
+        });
+        let need_ax_permission = matches!(
+            self.runtime
+                .platform
+                .inspect_permissions()
+                .state_of(PermissionKind::Accessibility),
+            PermissionState::Denied | PermissionState::StaleSignature
+        );
+
+        let mut tile_idx = 0usize;
+        let mut sections = Vec::with_capacity(SNAP_GROUPS.len());
+        for &(group_label, actions) in SNAP_GROUPS {
+            let mut rows = Vec::new();
+            for pair in actions.chunks(2) {
+                let mut row = div().w_full().flex().gap(px(8.0));
+                for &act in pair {
+                    row = row.child(self.render_window_snap_tile(tile_idx, act, gap_px, cx));
+                    tile_idx += 1;
+                }
+                if pair.len() == 1 {
+                    row = row.child(div().flex_1().min_w(px(0.0)));
+                }
+                rows.push(row);
+            }
+            sections.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(self.render_group_label(group_label))
+                    .children(rows),
+            );
+        }
+
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(self.render_page_header("窗口分屏", ""))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(self.render_segmented(
+                                "seg-gap",
+                                &[(0u32, "紧贴 0px"), (6u32, "留缝 6px")],
+                                gap_val,
+                                |this, v, cx| this.set_window_gap_px(v, cx),
+                                cx,
+                            ))
+                            .child(self.render_button(
+                                "btn-reset-all-snaps",
+                                "恢复默认",
+                                ButtonTone::Secondary,
+                                |this, _, _, cx| this.reset_all_window_snap_hotkeys(cx),
+                                cx,
+                            )),
+                    ),
+            )
+            .when(need_ax_permission, |el| {
+                el.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(t.elevated_bg)
+                        .border_1()
+                        .border_color(t.signal_err)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w(px(0.0))
+                                .child(
+                                    svg()
+                                        .path("icons/alert-triangle.svg")
+                                        .size(px(13.0))
+                                        .flex_shrink_0()
+                                        .text_color(t.signal_err),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_primary)
+                                        .child("尚未授予「辅助功能」权限，分屏快捷键暂无法移动其它应用窗口"),
+                                ),
+                        )
+                        .child(self.render_button(
+                            "btn-snap-grant-ax",
+                            "前往授权",
+                            ButtonTone::Primary,
+                            |this, _, _, cx| {
+                                this.open_system_permission(PermissionKind::Accessibility, cx);
+                            },
+                            cx,
+                        )),
+                )
+            })
+            .when(has_any_conflict, |el| {
+                el.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(t.elevated_bg)
                         .border_1()
                         .border_color(t.hairline)
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .text_xs()
                         .child(
                             svg()
                                 .path("icons/alert-triangle.svg")
-                                .size(px(15.0))
+                                .size(px(13.0))
                                 .flex_shrink_0()
-                                .text_color(t.accent_metallic),
+                                .text_color(t.text_muted),
                         )
-                        .child(div().text_color(t.text_primary).child(note)),
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.text_muted)
+                                .child("部分快捷键已被系统或其它应用占用，点击键帽可改绑"),
+                        ),
                 )
             })
-            .child(self.render_grouped_card(vec![
-                self.render_setting_row(
-                    "唤出 / 隐藏桌角",
-                    format!("目标配置：{configured_launcher}（修改后立即热生效，无需重启）"),
-                    launcher_ctrl,
-                ),
-                self.render_setting_row(
-                    "框选截屏 / 桌面钉图",
-                    format!(
-                        "目标配置：{configured_screenshot}{}",
-                        shot_status
-                            .conflict_note
-                            .as_ref()
-                            .map(|n| format!(" · {n}"))
-                            .unwrap_or_default()
-                    ),
-                    screenshot_ctrl,
-                ),
-                self.render_setting_row(
-                    "打开剪贴板历史",
-                    "唤出后直达剪贴板 MasterDetail 子视图（面板内亦可直接按此组合）",
-                    clip_ctrl,
-                ),
-                self.render_setting_row(
-                    "打开设置中心",
-                    "主面板内随时呼出",
-                    self.render_keycap(if is_macos { "⌘," } else { "Ctrl+," }, false)
-                        .into_any_element(),
-                ),
-                self.render_setting_row(
-                    "打开动作菜单",
-                    "查看当前选中项的二级操作（VS Code、终端、格式化等）",
-                    self.render_keycap(if is_macos { "⌘K" } else { "Ctrl+K" }, false)
-                        .into_any_element(),
-                ),
-            ]))
-            .child(self.render_group_label("窗口分屏（Rectangle 默认，点击可修改或解绑）"))
-            .child(self.render_grouped_card(
-                WindowSnapAction::ALL
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .map(|(idx, act)| {
-                        let aid = act.action_id();
-                        let recording = self.recording_action_id.as_deref() == Some(aid);
-                        let (configured, conflict) = self
-                            .runtime
-                            .hotkeys
-                            .lock()
-                            .ok()
-                            .and_then(|r| {
-                                r.get(aid).map(|e| {
-                                    let label = e
-                                        .binding
-                                        .as_ref()
-                                        .map(|b| b.display(is_macos))
-                                        .unwrap_or_else(|| "未绑定".into());
-                                    let note = match &e.state {
-                                        nookim_sdk::HotkeyRegistrationState::Conflict(c) => {
-                                            Some(c.summary())
-                                        }
-                                        _ => None,
-                                    };
-                                    (label, note)
-                                })
-                            })
-                            .unwrap_or_else(|| ("未绑定".into(), None));
-                        let aid_rec = aid;
-                        let aid_reset = aid;
-                        let aid_clear = aid;
-                        let ctrl = div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .id(("btn-rec-win", idx))
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(if recording {
-                                        t.selected_bg
-                                    } else {
-                                        t.keycap_bg
-                                    })
-                                    .border_1()
-                                    .border_color(if recording {
-                                        t.accent_metallic
-                                    } else {
-                                        t.keycap_border
-                                    })
-                                    .text_size(px(11.0))
-                                    .text_color(t.text_primary)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_hotkey_recording(aid_rec, cx);
-                                    }))
-                                    .child(if recording {
-                                        "按下组合键…".to_string()
-                                    } else {
-                                        configured
-                                    }),
-                            )
-                            .child(self.render_pill_button(
-                                ("btn-win-reset", idx),
-                                "默认",
-                                false,
-                                move |this, _, _, cx| this.reset_hotkey_default(aid_reset, cx),
-                                cx,
-                            ))
-                            .child(self.render_pill_button(
-                                ("btn-win-clear", idx),
-                                "清除",
-                                false,
-                                move |this, _, _, cx| this.clear_hotkey(aid_clear, cx),
-                                cx,
-                            ))
-                            .into_any_element();
-                        self.render_setting_row(
-                            act.title(),
-                            conflict.unwrap_or_else(|| "全局静默分屏，不弹出主窗口".into()),
-                            ctrl,
-                        )
-                    })
-                    .collect(),
-            ))
+            .children(sections)
             .into_any_element()
     }
 
-    fn render_settings_mac_keymap(&self, cx: &mut Context<Self>) -> AnyElement {
+    #[cfg(target_os = "windows")]
+    fn render_windows_mac_keymap_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let state = self.runtime.keymap.state();
-        let state_label = state.display_label();
         let is_running = matches!(
             state,
             KeymapRuntimeState::Active
@@ -858,7 +1932,6 @@ impl NookimWindow {
         );
         let is_paused = matches!(state, KeymapRuntimeState::Paused);
         let kanata_running = is_kanata_running();
-
         let excluded: Vec<String> = self
             .runtime
             .config
@@ -866,136 +1939,113 @@ impl NookimWindow {
             .map(|c| c.platform.keymap_excluded_apps.clone())
             .unwrap_or_default();
 
-        let enable_switch = self.render_toggle_switch(
-            "sw-keymap-enable",
-            is_running,
-            |this, _, _, cx| this.toggle_keymap_enabled(cx),
-            cx,
-        );
-
         let mut rows = vec![self.render_setting_row(
-            "启用 Mac Command 键位层",
-            format!("当前运行态：{state_label} · 独立子进程隔离"),
-            enable_switch,
+            "Mac Command 键位",
+            format!("当前状态：{}", state.display_label()),
+            self.render_toggle_switch(
+                "sw-keymap-enable",
+                is_running,
+                |this, _, _, cx| this.toggle_keymap_enabled(cx),
+                cx,
+            ),
         )];
-
         if is_running {
-            let controls = div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(self.render_pill_button(
-                    "btn-km-pause",
-                    if is_paused { "恢复" } else { "暂停" },
-                    false,
-                    |this, _, _, cx| this.toggle_keymap_pause(cx),
-                    cx,
-                ))
-                .child(self.render_pill_button(
-                    "btn-km-estop",
-                    "紧急停止",
-                    true,
-                    |this, _, _, cx| this.emergency_stop_keymap(cx),
-                    cx,
-                ))
-                .into_any_element();
             rows.push(self.render_setting_row(
-                "运行控制与物理逃生",
-                "任何时候按 LCtrl + Space + Esc 立即释放合成键并退出 Worker",
-                controls,
+                "运行控制",
+                "逃生键：LCtrl + Space + Esc",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(self.render_button(
+                        "btn-km-pause",
+                        if is_paused { "恢复" } else { "暂停" },
+                        ButtonTone::Secondary,
+                        |this, _, _, cx| this.toggle_keymap_pause(cx),
+                        cx,
+                    ))
+                    .child(self.render_button(
+                        "btn-km-estop",
+                        "紧急停止",
+                        ButtonTone::Danger,
+                        |this, _, _, cx| this.emergency_stop_keymap(cx),
+                        cx,
+                    ))
+                    .into_any_element(),
             ));
         }
 
-        let rule_pairs = [
-            ("LAlt + 字母 / 数字", "Ctrl + 对应键"),
-            ("LAlt + Q", "Alt + F4（退出应用）"),
-            ("LAlt + Tab", "系统切窗（松开确认）"),
-            ("LAlt + Backspace", "删除至行首"),
-            ("LAlt + ← / →", "Home / End"),
-            ("LAlt + ↑ / ↓", "Ctrl+Home / End"),
-            ("物理 LCtrl", "原样保留（终端 Ctrl+C）"),
-        ];
-
-        let rules_card = div()
-            .p(px(12.0))
-            .rounded(px(9.0))
-            .bg(t.elevated_bg)
-            .border_1()
-            .border_color(t.hairline)
+        div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .children(rule_pairs.into_iter().map(|(lhs, rhs)| {
+            .gap(px(8.0))
+            .pt(px(4.0))
+            .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(px(11.5))
-                    .child(div().text_color(t.text_primary).child(lhs))
-                    .child(div().text_color(t.text_muted).child(rhs))
-            }));
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(self.render_page_header(
-                "Mac 键位（仅 Windows）",
-                "精确对齐本机 mac.kbd 语义，远程桌面与管理员窗口自动挂起防卡键",
-            ))
-            .when(kanata_running, |col| {
-                col.child(
+                    .child(self.render_group_label("Mac 键位（Windows）"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(self.render_button(
+                                "btn-add-km-ex-inline",
+                                "+ 添加排除",
+                                ButtonTone::Secondary,
+                                |this, _, window, cx| {
+                                    this.clear_settings_draft();
+                                    this.settings_inline_draft = Some(SettingsInlineDraft {
+                                        kind: SettingsDraftKind::KeymapExcludedApp,
+                                        value: String::new(),
+                                    });
+                                    window.focus(&this.focus_handle, cx);
+                                    window.notify_text_input_changed(&this.focus_handle);
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(self.render_button(
+                                "btn-add-km-ex-clip",
+                                "读剪贴板",
+                                ButtonTone::Secondary,
+                                |this, _, _, cx| this.add_excluded_app_from_clipboard(cx),
+                                cx,
+                            )),
+                    ),
+            )
+            .when(kanata_running, |el| {
+                el.child(
                     div()
                         .px(px(12.0))
-                        .py(px(9.0))
+                        .py(px(8.0))
                         .rounded(px(8.0))
-                        .bg(t.selected_bg)
+                        .bg(t.elevated_bg)
                         .border_1()
-                        .border_color(t.hairline)
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_xs()
-                        .child(
-                            svg()
-                                .path("icons/alert-triangle.svg")
-                                .size(px(15.0))
-                                .text_color(t.accent_metallic),
-                        )
-                        .child(
-                            div()
-                                .text_color(t.text_primary)
-                                .child("检测到外部 Kanata 正在运行：请先退出 Kanata 后再启用"),
-                        ),
+                        .border_color(t.signal_err)
+                        .text_size(px(11.5))
+                        .text_color(t.text_primary)
+                        .child("检测到 Kanata 正在运行，请先退出后再启用"),
                 )
             })
             .child(self.render_grouped_card(rows))
-            .child(self.render_group_label("键位映射速查"))
-            .child(rules_card)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(self.render_group_label("自动挂起排除名单"))
-                    .child(self.render_pill_button(
-                        "btn-add-ex-clip",
-                        "+ 从剪贴板添加进程名",
-                        false,
-                        |this, _, _, cx| this.add_excluded_app_from_clipboard(cx),
-                        cx,
-                    )),
+            .when_some(
+                self.render_inline_draft_box(
+                    SettingsDraftKind::KeymapExcludedApp,
+                    "输入进程名（如 mstsc.exe）后回车保存",
+                    cx,
+                ),
+                |el, box_el| el.child(box_el),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .children(excluded.into_iter().enumerate().map(|(idx, app)| {
-                        let app_del = app.clone();
+            .when(!excluded.is_empty(), |el| {
+                el.child(div().flex().flex_wrap().gap(px(6.0)).children(
+                    excluded.into_iter().enumerate().map(|(idx, app)| {
+                        let del = app.clone();
                         div()
-                            .id(("rm-ex", idx))
-                            .px(px(9.0))
+                            .id(("rm-km-ex", idx))
+                            .px(px(8.0))
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(t.elevated_bg)
@@ -1004,113 +2054,20 @@ impl NookimWindow {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_excluded_app(&app_del, cx);
+                                this.remove_excluded_app(&del, cx);
                             }))
                             .child(div().text_color(t.text_primary).child(app))
                             .child(div().text_color(t.text_muted).child("×"))
-                    })),
-            )
-            .into_any_element()
-    }
-
-    fn render_settings_clipboard(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let (smart_enabled, excluded) = self
-            .runtime
-            .config
-            .lock()
-            .map(|c| {
-                (
-                    c.shared.clipboard_smart_suggest,
-                    c.shared.clipboard_excluded_apps.clone(),
-                )
+                    }),
+                ))
             })
-            .unwrap_or((true, Vec::new()));
-        let count = self.runtime.clipboard.count();
-
-        let suggest_switch = self.render_toggle_switch(
-            "sw-clip-suggest",
-            smart_enabled,
-            |this, _, _, cx| this.toggle_clipboard_smart_suggest(cx),
-            cx,
-        );
-        let clear_btn = self.render_pill_button(
-            "btn-clip-clear-all",
-            "清空未置顶",
-            true,
-            |this, _, _, cx| this.clear_unpinned_clipboard(cx),
-            cx,
-        );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(self.render_page_header(
-                "剪贴板与智能秒荐",
-                "仅本地 SQLite 加密清理落盘，绝不上传云端；高熵密钥与密码管理器自动拦截",
-            ))
-            .child(self.render_grouped_card(vec![
-                self.render_setting_row(
-                    "30 秒空态智能秒荐",
-                    "刚复制 JSON、时间戳或链接后，唤出面板首行自动提供一键本地处理",
-                    suggest_switch,
-                ),
-                self.render_setting_row(
-                    format!("本地历史记录（共 {count} 条）"),
-                    "保留最近 200 条未置顶文本；置顶记录永久保留",
-                    clear_btn,
-                ),
-            ]))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(self.render_group_label("隐私来源排除名单（不记录、不预览）"))
-                    .child(self.render_pill_button(
-                        "btn-add-clip-ex",
-                        "+ 从剪贴板添加进程名",
-                        false,
-                        |this, _, _, cx| this.add_clipboard_excluded_from_clipboard(cx),
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .children(excluded.into_iter().enumerate().map(|(idx, app)| {
-                        let app_del = app.clone();
-                        div()
-                            .id(("rm-clip-ex", idx))
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(t.elevated_bg)
-                            .border_1()
-                            .border_color(t.hairline)
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(px(11.5))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_clipboard_excluded(&app_del, cx);
-                            }))
-                            .child(div().text_color(t.text_primary).child(app))
-                            .child(div().text_color(t.text_muted).child("×"))
-                    })),
-            )
             .into_any_element()
     }
 
     fn render_settings_catalog(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
         let (workspaces, quicklinks) = self
             .runtime
             .config
@@ -1126,7 +2083,7 @@ impl NookimWindow {
                             .workspace_paths
                             .get(&w.id)
                             .cloned()
-                            .unwrap_or_else(|| "待重绑本机路径".into());
+                            .unwrap_or_else(|| "待绑定本机路径".into());
                         (w.id.clone(), w.label.clone(), p)
                     })
                     .collect();
@@ -1150,7 +2107,7 @@ impl NookimWindow {
         let ws_rows: Vec<AnyElement> = if workspaces.is_empty() {
             vec![self.render_setting_row(
                 "暂无常用目录",
-                "复制任意本机目录路径后点击右上角添加，即可快速搜索并用 VS Code / 终端打开",
+                "",
                 div().into_any_element(),
             )]
         } else {
@@ -1158,60 +2115,87 @@ impl NookimWindow {
                 .into_iter()
                 .enumerate()
                 .map(|(idx, (id, label, path))| {
-                    let rm = self.render_pill_button(
-                        ("rm-ws", idx),
-                        "移除",
-                        false,
-                        move |this, _, _, cx| this.remove_workspace(&id, cx),
-                        cx,
-                    );
-                    self.render_setting_row(label, path, rm)
+                    self.render_setting_row(
+                        label,
+                        path,
+                        self.render_button(
+                            ("rm-ws", idx),
+                            "移除",
+                            ButtonTone::Secondary,
+                            move |this, _, _, cx| this.remove_workspace(&id, cx),
+                            cx,
+                        ),
+                    )
                 })
                 .collect()
         };
 
-        let ql_rows: Vec<AnyElement> = quicklinks
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (id, title, kw, url))| {
-                let ctrl = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .when(!kw.is_empty(), |el| el.child(self.render_keycap(kw, false)))
-                    .child(self.render_pill_button(
-                        ("rm-ql", idx),
-                        "移除",
-                        false,
-                        move |this, _, _, cx| this.remove_quicklink(&id, cx),
-                        cx,
-                    ))
-                    .into_any_element();
-                self.render_setting_row(title, url, ctrl)
-            })
-            .collect();
+        let ql_rows: Vec<AnyElement> = if quicklinks.is_empty() {
+            vec![self.render_setting_row(
+                "暂无快捷网址",
+                "",
+                div().into_any_element(),
+            )]
+        } else {
+            quicklinks
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (id, title, kw, url))| {
+                    let ctrl = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(!kw.is_empty(), |el| el.child(self.render_keycap(kw, false)))
+                        .child(self.render_button(
+                            ("rm-ql", idx),
+                            "移除",
+                            ButtonTone::Secondary,
+                            move |this, _, _, cx| this.remove_quicklink(&id, cx),
+                            cx,
+                        ))
+                        .into_any_element();
+                    self.render_setting_row(title, url, ctrl)
+                })
+                .collect()
+        };
 
         div()
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(self.render_page_header(
-                "常用目录与快捷网址",
-                "逻辑名称跨端共享，真实路径按设备独立解析（Device 层）",
-            ))
+            .child(self.render_page_header("搜索与入口", ""))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(self.render_group_label("常用目录工作区"))
-                    .child(self.render_pill_button(
-                        "btn-add-ws-clip",
-                        "+ 从剪贴板添加目录",
-                        false,
-                        |this, _, _, cx| this.add_workspace_from_clipboard(cx),
+                    .child(self.render_group_label("常用目录"))
+                    .child(self.render_button(
+                        "btn-add-ws-inline",
+                        "+ 添加",
+                        ButtonTone::Secondary,
+                        |this, _, window, cx| {
+                            this.clear_settings_draft();
+                            this.settings_inline_draft = Some(SettingsInlineDraft {
+                                kind: SettingsDraftKind::WorkspacePath,
+                                value: String::new(),
+                            });
+                            window.focus(&this.focus_handle, cx);
+                            window.notify_text_input_changed(&this.focus_handle);
+                            cx.notify();
+                        },
                         cx,
                     )),
+            )
+            .when_some(
+                self.render_inline_draft_box(
+                    SettingsDraftKind::WorkspacePath,
+                    "输入或粘贴本机目录路径后回车保存",
+                    cx,
+                ),
+                |el, box_el| el.child(box_el),
             )
             .child(self.render_grouped_card(ws_rows))
             .child(
@@ -1219,26 +2203,280 @@ impl NookimWindow {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(self.render_group_label("快捷网址（支持 {query} 搜索词）"))
-                    .child(self.render_pill_button(
-                        "btn-add-ql-clip",
-                        "+ 从剪贴板添加网址",
-                        false,
-                        |this, _, _, cx| this.add_quicklink_from_clipboard(cx),
+                    .child(self.render_group_label("快捷网址"))
+                    .child(self.render_button(
+                        "btn-add-ql-inline",
+                        "+ 添加",
+                        ButtonTone::Secondary,
+                        |this, _, window, cx| {
+                            this.clear_settings_draft();
+                            this.settings_inline_draft = Some(SettingsInlineDraft {
+                                kind: SettingsDraftKind::QuicklinkUrl,
+                                value: String::new(),
+                            });
+                            window.focus(&this.focus_handle, cx);
+                            window.notify_text_input_changed(&this.focus_handle);
+                            cx.notify();
+                        },
                         cx,
                     )),
             )
+            .when_some(
+                self.render_inline_draft_box(
+                    SettingsDraftKind::QuicklinkUrl,
+                    "输入 http(s):// 网址（支持 {query}）后回车保存",
+                    cx,
+                ),
+                |el, box_el| el.child(box_el),
+            )
             .child(self.render_grouped_card(ql_rows))
+            .into_any_element()
+    }
+
+    fn render_settings_clipboard(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let (smart_enabled, clip_excluded) = self
+            .runtime
+            .config
+            .lock()
+            .map(|cfg| {
+                (
+                    cfg.shared.clipboard_smart_suggest,
+                    cfg.shared.clipboard_excluded_apps.clone(),
+                )
+            })
+            .unwrap_or((true, Vec::new()));
+
+        let clip_count = self.runtime.clipboard.count();
+        let missing_presets: Vec<&'static str> = PASSWORD_MANAGER_PRESETS
+            .iter()
+            .copied()
+            .filter(|p| !clip_excluded.iter().any(|x| x.eq_ignore_ascii_case(p)))
+            .collect();
+
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(self.render_page_header("剪贴板", ""))
+            .child(self.render_grouped_card(vec![
+                self.render_setting_row(
+                    "30 秒智能动作条",
+                    "",
+                    self.render_toggle_switch(
+                        "sw-clip-suggest",
+                        smart_enabled,
+                        |this, _, _, cx| this.toggle_clipboard_smart_suggest(cx),
+                        cx,
+                    ),
+                ),
+                self.render_setting_row(
+                    format!("本地历史（{clip_count} 条）"),
+                    "",
+                    self.render_button(
+                        "btn-clip-clear-all",
+                        "清空未置顶",
+                        ButtonTone::Danger,
+                        |this, _, _, cx| this.clear_unpinned_clipboard(cx),
+                        cx,
+                    ),
+                ),
+            ]))
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .text_color(t.text_muted)
-                    .child("使用示例：输入 `gh gpui` 直接在 GitHub 搜索，选中目录按 Ctrl+K 选择 VS Code 或终端打开。"),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(self.render_group_label("隐私屏蔽应用"))
+                    .child(self.render_button(
+                        "btn-add-clip-ex-inline",
+                        "+ 添加",
+                        ButtonTone::Secondary,
+                        |this, _, window, cx| {
+                            this.clear_settings_draft();
+                            this.settings_inline_draft = Some(SettingsInlineDraft {
+                                kind: SettingsDraftKind::ClipboardExcludedApp,
+                                value: String::new(),
+                            });
+                            window.focus(&this.focus_handle, cx);
+                            window.notify_text_input_changed(&this.focus_handle);
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
+            .when_some(
+                self.render_inline_draft_box(
+                    SettingsDraftKind::ClipboardExcludedApp,
+                    "输入进程名（如 1Password）后回车保存",
+                    cx,
+                ),
+                |el, box_el| el.child(box_el),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(9.0))
+                    .bg(t.elevated_bg)
+                    .border_1()
+                    .border_color(t.hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div().flex().flex_wrap().gap(px(6.0)).children(
+                            clip_excluded.into_iter().enumerate().map(|(idx, app)| {
+                                let del = app.clone();
+                                div()
+                                    .id(("rm-clip-ex", idx))
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.keycap_bg)
+                                    .border_1()
+                                    .border_color(t.keycap_border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_clipboard_excluded(&del, cx);
+                                    }))
+                                    .child(div().text_color(t.text_primary).child(app))
+                                    .child(div().text_color(t.text_muted).child("×"))
+                            }),
+                        ),
+                    )
+                    .when(!missing_presets.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .pt(px(6.0))
+                                .border_t_1()
+                                .border_color(t.hairline)
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(t.text_muted)
+                                        .child("快捷添加："),
+                                )
+                                .children(missing_presets.into_iter().enumerate().map(
+                                    |(i, preset)| {
+                                        div()
+                                            .id(("clip-preset", i))
+                                            .h(px(22.0))
+                                            .px(px(7.0))
+                                            .rounded(px(5.0))
+                                            .bg(t.window_bg)
+                                            .border_1()
+                                            .border_color(t.hairline)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.5))
+                                            .text_color(t.text_muted)
+                                            .cursor_pointer()
+                                            .hover(|s| s.text_color(t.text_primary))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.add_clipboard_excluded_app(preset, cx);
+                                            }))
+                                            .child(format!("+ {preset}"))
+                                    },
+                                )),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
-    fn render_settings_local_ai(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings_ssh(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let is_macos = cfg!(target_os = "macos");
+        let ssh_opts = available_terminal_options(is_macos);
+        let current_ssh_term = self
+            .runtime
+            .config
+            .lock()
+            .ok()
+            .and_then(|c| c.platform.ssh_terminal_app.clone())
+            .unwrap_or_else(|| {
+                ssh_opts
+                    .first()
+                    .map(|(id, _)| (*id).to_string())
+                    .unwrap_or_default()
+            });
+        let ssh_seg_opts: Vec<(&'static str, &'static str)> = ssh_opts.to_vec();
+        let cur_ssh_static = ssh_seg_opts
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(&current_ssh_term))
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| ssh_seg_opts.first().map(|(id, _)| *id).unwrap_or(""));
+
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(self.render_page_header("SSH", ""))
+            .child(self.render_group_label("默认终端"))
+            .child(
+                div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(9.0))
+                    .bg(t.elevated_bg)
+                    .border_1()
+                    .border_color(t.hairline)
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .children(ssh_seg_opts.iter().enumerate().map(|(i, &(opt_id, label))| {
+                        let active = opt_id == cur_ssh_static;
+                        let opt_owned = opt_id.to_string();
+                        div()
+                            .id(("ssh-term-pill", i))
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(if active {
+                                t.accent_metallic
+                            } else {
+                                t.keycap_bg
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                t.accent_metallic
+                            } else {
+                                t.keycap_border
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .text_color(if active {
+                                t.window_bg
+                            } else {
+                                t.text_primary
+                            })
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_ssh_terminal_app(Some(opt_owned.clone()), cx);
+                            }))
+                            .child(label)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_ocr_translate(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let (mirror, custom_url) = self.runtime.model_hub.current_mirror();
         let idle_secs = self
@@ -1251,136 +2489,55 @@ impl NookimWindow {
         let llama_ok = self.runtime.model_hub.find_llama_server().is_some();
         let ort_ok = self.runtime.model_hub.find_onnxruntime_dylib().is_some();
 
-        let mirror_seg = div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .children(
-                [
-                    ModelMirror::ModelScope,
-                    ModelMirror::HuggingFace,
-                    ModelMirror::Custom,
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, m)| {
-                    let active = mirror == m;
+        let status_tile = |title: &'static str, ok: bool, ok_text: &'static str, miss_text: &'static str| {
+            div()
+                .flex_1()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(9.0))
+                .bg(t.elevated_bg)
+                .border_1()
+                .border_color(t.hairline)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
                     div()
-                        .id(("ai-mirror", i))
-                        .px(px(8.0))
-                        .py(px(3.5))
-                        .rounded(px(5.0))
-                        .bg(if active {
-                            t.selected_bg
-                        } else {
-                            t.keycap_bg
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            t.selected_border
-                        } else {
-                            t.keycap_border
-                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            svg()
+                                .path(if ok {
+                                    "icons/check.svg"
+                                } else {
+                                    "icons/alert-triangle.svg"
+                                })
+                                .size(px(14.0))
+                                .text_color(if ok {
+                                    t.signal_ok
+                                } else {
+                                    t.accent_metallic
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(t.text_primary)
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
                         .text_size(px(11.0))
-                        .text_color(if active {
-                            t.text_primary
-                        } else {
-                            t.text_muted
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_ai_model_mirror(m, cx);
-                        }))
-                        .child(match m {
-                            ModelMirror::ModelScope => "ModelScope",
-                            ModelMirror::HuggingFace => "HuggingFace",
-                            ModelMirror::Custom => "自定义",
-                        })
-                }),
-            )
-            .into_any_element();
+                        .text_color(if ok { t.text_muted } else { t.signal_err })
+                        .whitespace_nowrap()
+                        .child(if ok { ok_text } else { miss_text }),
+                )
+        };
 
-        let idle_seg = div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .children([120u64, 180, 300].into_iter().enumerate().map(|(i, s)| {
-                let active = idle_secs == s;
-                div()
-                    .id(("ai-idle", i))
-                    .px(px(8.0))
-                    .py(px(3.5))
-                    .rounded(px(5.0))
-                    .bg(if active {
-                        t.selected_bg
-                    } else {
-                        t.keycap_bg
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        t.selected_border
-                    } else {
-                        t.keycap_border
-                    })
-                    .text_size(px(11.0))
-                    .text_color(if active {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_ai_idle_unload_secs(s, cx);
-                    }))
-                    .child(format!("{} 分钟", s / 60))
-            }))
-            .into_any_element();
-
-        let tier_seg = div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .children(
-                [ModelAssetId::HyMt3Q4Km, ModelAssetId::HyMt2Light2Bit]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, tier)| {
-                        let active = cur_tier == tier;
-                        div()
-                            .id(("ai-tier", i))
-                            .px(px(8.0))
-                            .py(px(3.5))
-                            .rounded(px(5.0))
-                            .bg(if active {
-                                t.selected_bg
-                            } else {
-                                t.keycap_bg
-                            })
-                            .border_1()
-                            .border_color(if active {
-                                t.selected_border
-                            } else {
-                                t.keycap_border
-                            })
-                            .text_size(px(11.0))
-                            .text_color(if active {
-                                t.text_primary
-                            } else {
-                                t.text_muted
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_ai_translate_tier(tier, cx);
-                            }))
-                            .child(match tier {
-                                ModelAssetId::HyMt2Light2Bit => "Hy-MT2 轻量",
-                                _ => "Hy-MT3 推荐",
-                            })
-                    }),
-            )
-            .into_any_element();
-
-        let asset_rows: Vec<AnyElement> = [
+        let asset_cards: Vec<AnyElement> = [
             ModelAssetId::PpOcrV5Mobile,
             ModelAssetId::HyMt3Q4Km,
             ModelAssetId::HyMt2Light2Bit,
@@ -1389,122 +2546,198 @@ impl NookimWindow {
         .enumerate()
         .map(|(idx, id)| {
             let status = self.runtime.model_hub.asset_status(id);
-            let (desc, btn_label, is_dl, can_del) = match &status {
-                AssetStatus::NotDownloaded => (
-                    format!("未下载 · 约 {} · 首次使用时自动后台下载", id.size_label()),
-                    "立即下载",
-                    false,
-                    false,
-                ),
-                AssetStatus::Downloading(p) => (
-                    format!(
-                        "下载中 {:.0}% · {:.1} MB/s · {}",
-                        p.fraction() * 100.0,
-                        p.speed_bps as f64 / (1024.0 * 1024.0),
-                        p.source_label
-                    ),
-                    "取消",
-                    true,
-                    false,
-                ),
-                AssetStatus::Verifying => ("正在校验 SHA256…".into(), "取消", true, false),
-                AssetStatus::Ready => (
-                    format!("已就绪（{}）· 校验通过", id.size_label()),
-                    "已就绪",
-                    false,
-                    true,
-                ),
-                AssetStatus::Failed(e) => (format!("失败：{e}"), "重试", false, false),
+            let progress_pct = match &status {
+                AssetStatus::Downloading(p) => Some(p.fraction().clamp(0.0, 1.0)),
+                _ => None,
             };
-            let mut ctrl = div().flex().items_center().gap(px(5.0));
-            if !matches!(status, AssetStatus::Ready) {
-                ctrl = ctrl.child(self.render_pill_button(
-                    ("ai-dl", idx),
-                    btn_label,
-                    false,
-                    move |this, _, _, cx| {
-                        if is_dl {
-                            this.runtime.model_hub.cancel_download(id);
-                        } else {
-                            this.runtime.model_hub.start_download_async(id);
-                        }
-                        cx.notify();
-                    },
-                    cx,
-                ));
-            }
-            if can_del {
-                ctrl = ctrl.child(self.render_pill_button(
+            let desc = match &status {
+                AssetStatus::NotDownloaded => format!("约 {} · 首次使用自动下载", id.size_label()),
+                AssetStatus::Downloading(p) => format!(
+                    "{:.0}% · {:.1} MB/s · {}",
+                    p.fraction() * 100.0,
+                    p.speed_bps as f64 / (1024.0 * 1024.0),
+                    p.source_label
+                ),
+                AssetStatus::Verifying => "正在校验文件完整性…".into(),
+                AssetStatus::Ready => format!("已就绪 · {}", id.size_label()),
+                AssetStatus::Failed(e) => format!("下载失败：{e}"),
+            };
+
+            let action_el = match &status {
+                AssetStatus::Ready => self.render_button(
                     ("ai-del", idx),
-                    "删除缓存",
-                    true,
+                    "删除",
+                    ButtonTone::Danger,
                     move |this, _, _, cx| {
                         let _ = this.runtime.model_hub.delete_asset(id);
                         this.status_hint = Some(format!("已清理 {} 缓存", id.display_name()));
                         cx.notify();
                     },
                     cx,
-                ));
-            }
-            self.render_setting_row(id.display_name(), desc, ctrl.into_any_element())
+                ),
+                AssetStatus::Downloading(_) | AssetStatus::Verifying => self.render_button(
+                    ("ai-cancel", idx),
+                    "取消",
+                    ButtonTone::Secondary,
+                    move |this, _, _, cx| {
+                        this.runtime.model_hub.cancel_download(id);
+                        cx.notify();
+                    },
+                    cx,
+                ),
+                AssetStatus::NotDownloaded => self.render_button(
+                    ("ai-dl", idx),
+                    "立即下载",
+                    ButtonTone::Primary,
+                    move |this, _, _, cx| {
+                        this.runtime.model_hub.start_download_async(id);
+                        cx.notify();
+                    },
+                    cx,
+                ),
+                AssetStatus::Failed(_) => self.render_button(
+                    ("ai-retry", idx),
+                    "重试",
+                    ButtonTone::Primary,
+                    move |this, _, _, cx| {
+                        this.runtime.model_hub.start_download_async(id);
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            };
+
+            div()
+                .px(px(14.0))
+                .py(px(11.0))
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(t.text_primary)
+                                        .child(id.display_name()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_muted)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(desc),
+                                ),
+                        )
+                        .child(action_el),
+                )
+                .when_some(progress_pct, |el, pct| {
+                    let bar_w = (430.0 * pct).max(4.0);
+                    el.child(
+                        div()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded(px(99.0))
+                            .bg(t.window_bg)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(bar_w))
+                                    .rounded(px(99.0))
+                                    .bg(t.accent_metallic),
+                            ),
+                    )
+                })
+                .into_any_element()
         })
         .collect();
+
+        let idle_val = match idle_secs {
+            120 => 120u64,
+            300 => 300u64,
+            _ => 180u64,
+        };
+        let tier_val = match cur_tier {
+            ModelAssetId::HyMt2Light2Bit => ModelAssetId::HyMt2Light2Bit,
+            _ => ModelAssetId::HyMt3Q4Km,
+        };
 
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(self.render_page_header(
-                "本地 AI",
-                "模型绝不打进安装包；首次使用自动从镜像源断点续传并校验 SHA256，全本地离线推理",
-            ))
+            .child(self.render_page_header("识字与翻译", ""))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(status_tile("文字识别引擎", ort_ok, "已就绪", "缺少运行库"))
+                    .child(status_tile("离线翻译引擎", llama_ok, "已就绪", "缺少运行库")),
+            )
+            .child(self.render_group_label("离线模型"))
+            .child(self.render_grouped_card(asset_cards))
+            .child(self.render_group_label("下载与内存偏好"))
             .child(self.render_grouped_card(vec![
                 self.render_setting_row(
-                    "模型下载源",
-                    custom_url
-                        .map(|u| format!("当前自定义：{u}"))
-                        .unwrap_or_else(|| format!("当前：{}", mirror.label())),
-                    mirror_seg,
+                    "下载源",
+                    custom_url.unwrap_or_default(),
+                    self.render_segmented(
+                        "seg-ai-mirror",
+                        &[
+                            (ModelMirror::ModelScope, "国内镜像"),
+                            (ModelMirror::HuggingFace, "HuggingFace"),
+                            (ModelMirror::Custom, "自定义"),
+                        ],
+                        mirror,
+                        |this, m, cx| this.set_ai_model_mirror(m, cx),
+                        cx,
+                    ),
                 ),
                 self.render_setting_row(
-                    "翻译模型档位",
-                    "Hy-MT3 质量更优（1.29 GB）；轻量档适合小内存设备",
-                    tier_seg,
+                    "默认翻译模型",
+                    "",
+                    self.render_segmented(
+                        "seg-ai-tier",
+                        &[
+                            (ModelAssetId::HyMt3Q4Km, "标准推荐"),
+                            (ModelAssetId::HyMt2Light2Bit, "轻量省内存"),
+                        ],
+                        tier_val,
+                        |this, tier, cx| this.set_ai_translate_tier(tier, cx),
+                        cx,
+                    ),
                 ),
                 self.render_setting_row(
-                    "空闲自动回收",
-                    "无翻译请求后自动退出 llama-server 释放内存/显存",
-                    idle_seg,
-                ),
-            ]))
-            .child(self.render_group_label("外置模型与运行时状态"))
-            .child(self.render_grouped_card(asset_rows))
-            .child(self.render_grouped_card(vec![
-                self.render_setting_row(
-                    "ONNXRuntime 动态库",
-                    if ort_ok {
-                        "已检测到本机 libonnxruntime / onnxruntime.dll"
-                    } else {
-                        "未检测到（可配置 ORT_DYLIB_PATH 或放入数据目录 runtime/）"
-                    },
-                    div().into_any_element(),
-                ),
-                self.render_setting_row(
-                    "llama-server 推理引擎",
-                    if llama_ok {
-                        "已检测到本机 llama-server"
-                    } else {
-                        "未检测到（请安装 llama.cpp 或放入数据目录 runtime/）"
-                    },
-                    div().into_any_element(),
+                    "空闲释放内存",
+                    "",
+                    self.render_segmented(
+                        "seg-ai-idle",
+                        &[(120u64, "2 分钟"), (180u64, "3 分钟"), (300u64, "5 分钟")],
+                        idle_val,
+                        |this, s, cx| this.set_ai_idle_unload_secs(s, cx),
+                        cx,
+                    ),
                 ),
             ]))
             .into_any_element()
     }
 
-    fn render_settings_sync(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings_sync_data(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let (device_name, bundle_path_str, unresolved, ws_count, ql_count) = self
+        let (device_name, unresolved, ws_count, ql_count) = self
             .runtime
             .config
             .lock()
@@ -1512,51 +2745,34 @@ impl NookimWindow {
             .map(|cfg| {
                 (
                     cfg.device.device_name.clone(),
-                    cfg.default_bundle_path().to_string_lossy().to_string(),
                     cfg.unresolved_workspace_infos(),
                     cfg.shared.workspaces.len(),
                     cfg.shared.quicklinks.len(),
                 )
             })
-            .unwrap_or_else(|| ("本机".into(), "nookim-config-bundle.json".into(), Vec::new(), 0, 0));
-
-        let export_btn = self.render_pill_button(
-            "btn-export-bundle",
-            "导出到桌面",
-            true,
-            |this, _, _, cx| this.export_config_bundle(cx),
-            cx,
-        );
-        let import_btn = self.render_pill_button(
-            "btn-import-bundle",
-            "从桌面导入",
-            false,
-            |this, _, _, cx| this.import_config_bundle(cx),
-            cx,
-        );
+            .unwrap_or_else(|| ("本机".into(), Vec::new(), 0, 0));
 
         let chain_meta = self.runtime.config_sync.current_chain_meta();
         let snapshots = self.runtime.config_sync.list_snapshots();
         let device_name_for_chain = device_name.clone();
         let chain_card = if let Some(meta) = chain_meta {
-            let chain_short: String = meta.chain_id.chars().take(12).collect();
             self.render_grouped_card(vec![
                 self.render_setting_row(
-                    format!("Sync Chain 已启用 · Epoch {}", meta.epoch),
-                    format!("群 ID：{chain_short}… · {} 台成员设备 · 密钥存 Keychain/DPAPI", meta.members.len()),
+                    format!("已连接 {} 台设备", meta.members.len()),
+                    "",
                     div()
                         .flex()
                         .items_center()
                         .gap(px(5.0))
-                        .child(self.render_pill_button(
+                        .child(self.render_button(
                             "btn-chain-copy-phrase",
-                            "复制入群短语",
-                            false,
+                            "复制配对短语",
+                            ButtonTone::Secondary,
                             |this, _, _, cx| match this.runtime.config_sync.export_join_phrase() {
                                 Ok(phrase) => {
                                     this.runtime.clipboard.mark_self_copied(&phrase);
                                     let _ = this.runtime.platform.copy_text(&phrase);
-                                    this.status_hint = Some("已复制加密入群短语（请私下粘贴给新设备）".into());
+                                    this.toast_success("已复制配对短语");
                                     cx.notify();
                                 }
                                 Err(e) => {
@@ -1566,13 +2782,13 @@ impl NookimWindow {
                             },
                             cx,
                         ))
-                        .child(self.render_pill_button(
+                        .child(self.render_button(
                             "btn-chain-leave",
-                            "退出同步群",
-                            true,
+                            "退出",
+                            ButtonTone::Danger,
                             |this, _, _, cx| {
                                 let _ = this.runtime.config_sync.leave_chain();
-                                this.status_hint = Some("已退出 Sync Chain 并清除本机群密钥".into());
+                                this.toast_success("已退出同步");
                                 cx.notify();
                             },
                             cx,
@@ -1580,18 +2796,18 @@ impl NookimWindow {
                         .into_any_element(),
                 ),
                 self.render_setting_row(
-                    format!("本地配置快照（{}/5）", snapshots.len()),
+                    format!("配置快照（{}/5）", snapshots.len()),
                     snapshots
                         .first()
-                        .map(|s| format!("最新快照：{}", s.reason))
-                        .unwrap_or_else(|| "每次合并前自动备份，可一键回退".into()),
-                    self.render_pill_button(
+                        .map(|s| s.reason.clone())
+                        .unwrap_or_default(),
+                    self.render_button(
                         "btn-sync-rollback",
-                        "回退上一版本",
-                        false,
+                        "恢复上一版",
+                        ButtonTone::Secondary,
                         |this, _, _, cx| {
                             match this.runtime.config_sync.rollback_latest() {
-                                Ok(info) => {
+                                Ok(_info) => {
                                     if let Ok(reloaded) = nookim_kernel::ConfigService::load_or_create(
                                         &this.runtime.config_dir,
                                         this.runtime.platform.os_name(),
@@ -1599,8 +2815,7 @@ impl NookimWindow {
                                     {
                                         *cfg = reloaded;
                                     }
-                                    this.status_hint =
-                                        Some(format!("已回退至快照：{}", info.reason));
+                                    this.toast_success("已恢复配置");
                                 }
                                 Err(e) => this.status_hint = Some(e),
                             }
@@ -1612,19 +2827,19 @@ impl NookimWindow {
             ])
         } else {
             self.render_grouped_card(vec![self.render_setting_row(
-                "尚未创建多设备同步群",
-                "无账号模式：在本机生成加密群密钥后，通过短语加入第 2..N 台设备",
-                self.render_pill_button(
+                "多设备同步未开启",
+                "",
+                self.render_button(
                     "btn-chain-create",
-                    "创建同步群",
-                    false,
+                    "开启同步",
+                    ButtonTone::Primary,
                     move |this, _, _, cx| {
                         match this
                             .runtime
                             .config_sync
                             .create_new_chain(&device_name_for_chain)
                         {
-                            Ok(_) => this.status_hint = Some("已创建加密 Sync Chain".into()),
+                            Ok(_) => this.toast_success("已开启同步"),
                             Err(e) => this.status_hint = Some(e),
                         }
                         cx.notify();
@@ -1634,37 +2849,46 @@ impl NookimWindow {
             )])
         };
 
+        let sync_enabled = self.is_module_active("builtin.config_sync");
         let mut col = div()
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(self.render_page_header(
-                "设备与同步",
-                "无账号 Sync Chain 自动同步与跨端配置包：仅同步 Shared 与可选同 OS Platform，严禁泄漏本机路径与密钥",
-            ))
-            .child(self.render_group_label("无账号加密设备群（Sync Chain）"))
-            .child(chain_card)
-            .child(self.render_group_label("跨端配置包（Windows ↔ macOS）"))
-            .child(self.render_grouped_card(vec![
-                self.render_setting_row(
-                    "本机标识",
-                    format!(
-                        "{device_name} · {}（已配置 {ws_count} 个工作区 / {ql_count} 个快捷网址）",
-                        self.runtime.platform.os_name()
-                    ),
-                    div().into_any_element(),
-                ),
-                self.render_setting_row(
-                    "导出个人配置包",
-                    format!("输出至 {bundle_path_str}（仅含共享偏好与平台热键）"),
-                    export_btn,
-                ),
-                self.render_setting_row(
-                    "导入配置包",
-                    "读取桌面 nookim-config-bundle.json；异构 OS 自动保留本机平台热键",
-                    import_btn,
-                ),
-            ]));
+            .child(self.render_page_header("同步与备份", ""));
+
+        if sync_enabled {
+            col = col
+                .child(self.render_group_label("多设备同步"))
+                .child(chain_card);
+        }
+
+        col = col
+            .child(self.render_group_label("本地备份"))
+            .child(self.render_grouped_card(vec![self.render_setting_row(
+                format!("{device_name} · {}", self.runtime.platform.os_name()),
+                format!("{ws_count} 个目录 · {ql_count} 个网址"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(self.render_button(
+                        "btn-export-bundle",
+                        "导出",
+                        ButtonTone::Secondary,
+                        |this, _, _, cx| this.export_config_bundle(cx),
+                        cx,
+                    ))
+                    .child(self.render_button(
+                        "btn-import-bundle",
+                        "导入",
+                        ButtonTone::Secondary,
+                        |this, _, _, cx| this.import_config_bundle(cx),
+                        cx,
+                    ))
+                    .into_any_element(),
+            )]));
 
         if !unresolved.is_empty() {
             let rebind_rows: Vec<AnyElement> = unresolved
@@ -1672,176 +2896,1019 @@ impl NookimWindow {
                 .enumerate()
                 .map(|(idx, info)| {
                     let ws_id = info.id.clone();
-                    let title = match &info.alias {
-                        Some(alias) => format!("{}（别名 {alias}）", info.label),
-                        None => info.label.clone(),
-                    };
-                    let mut actions = div().flex().items_center().gap(px(6.0));
-                    if let Some(first_cand) = info.candidate_paths.first() {
-                        let cand_str = first_cand.to_string_lossy().to_string();
-                        let ws_id_btn = ws_id.clone();
-                        let cand_btn = cand_str.clone();
-                        actions = actions.child(self.render_pill_button(
+                    let action = if let Some(first_cand) = info.candidate_paths.first() {
+                        let cand_btn = first_cand.to_string_lossy().to_string();
+                        self.render_button(
                             ("btn-rebind-auto", idx),
-                            "一键绑定候选",
-                            true,
+                            "一键绑定",
+                            ButtonTone::Secondary,
                             move |this, _, _, cx| {
                                 this.rebind_workspace_local_path(
-                                    ws_id_btn.clone(),
+                                    ws_id.clone(),
                                     cand_btn.clone(),
                                     cx,
                                 );
                             },
                             cx,
-                        ));
+                        )
                     } else {
-                        actions = actions.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(t.text_muted)
-                                .child("请在「目录与网址」粘贴本地路径"),
-                        );
-                    }
-                    let subtitle = if let Some(first_cand) = info.candidate_paths.first() {
-                        format!("检测到本机候选目录：{}", first_cand.display())
-                    } else {
-                        format!("逻辑工作区 {} 尚未绑定本机有效路径", info.id)
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.text_muted)
+                            .child("待手动指定")
+                            .into_any_element()
                     };
-                    self.render_setting_row(title, subtitle, actions.into_any_element())
+                    let subtitle = info
+                        .candidate_paths
+                        .first()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "尚未绑定本机路径".into());
+                    self.render_setting_row(info.label, subtitle, action)
                 })
                 .collect();
-
             col = col
-                .child(self.render_group_label("待重绑的跨端逻辑工作区"))
+                .child(self.render_group_label("待绑定目录"))
                 .child(self.render_grouped_card(rebind_rows));
         }
 
         col.into_any_element()
     }
 
-    fn render_settings_modules_and_diag(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings_advanced(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let cfg_dir_str = self.runtime.config_dir.to_string_lossy().to_string();
-        let os_label = if cfg!(target_os = "windows") {
-            "Windows (asInvoker 普通用户权限)"
-        } else {
-            "macOS"
+        let perm_report = self.runtime.platform.inspect_permissions();
+        let perm_row = |idx: usize,
+                        kind: PermissionKind,
+                        title: &'static str,
+                        desc: &'static str,
+                        cx: &mut Context<Self>| {
+            let state = perm_report.state_of(kind);
+            let (state_label, need_action) = match state {
+                PermissionState::Granted => ("已授权", false),
+                PermissionState::NotRequired => ("无需授权", false),
+                PermissionState::StaleSignature => ("需重新授权", true),
+                PermissionState::Denied => ("未授权", true),
+                PermissionState::Unknown => ("未知", true),
+            };
+            let ctrl = if need_action {
+                self.render_button(
+                    ("perm-go", idx),
+                    "前往授权",
+                    ButtonTone::Secondary,
+                    move |this, _, _, cx| {
+                        this.open_system_permission(kind, cx);
+                    },
+                    cx,
+                )
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.0))
+                    .text_color(t.text_muted)
+                    .child(
+                        svg()
+                            .path("icons/check.svg")
+                            .size(px(13.0))
+                            .text_color(t.signal_ok),
+                    )
+                    .child(state_label)
+                    .into_any_element()
+            };
+            self.render_setting_row(title, desc, ctrl)
         };
 
-        let mod_rows: Vec<AnyElement> = self
+        let cfg_dir_str = self.runtime.config_dir.to_string_lossy().to_string();
+        let schema_dir_str = self
+            .runtime
+            .config_dir
+            .join("schema")
+            .to_string_lossy()
+            .to_string();
+        let schema_copy = schema_dir_str.clone();
+        let custom_theme_count = self
+            .theme_registry
+            .entries()
+            .iter()
+            .filter(|e| e.is_custom)
+            .count();
+
+        let optional_mods: Vec<_> = self
             .modules
             .iter()
-            .enumerate()
-            .map(|(idx, snap)| {
+            .filter(|m| !m.manifest.core_locked && m.state != ModuleState::UnsupportedOs)
+            .collect();
+        let mut mod_grid = Vec::new();
+        for (pair_idx, pair) in optional_mods.chunks(2).enumerate() {
+            let mut row = div().flex().gap(px(8.0));
+            for (sub, snap) in pair.iter().enumerate() {
                 let id = snap.manifest.id;
-                let locked = snap.manifest.core_locked;
                 let active = snap.state == ModuleState::Active;
                 let icon_path = resolve_icon_path(snap.manifest.icon);
-                let subtitle = match &snap.state {
-                    ModuleState::Active if locked => "核心底座（不可关闭）".to_string(),
-                    ModuleState::Active => "运行中".to_string(),
-                    ModuleState::Disabled => "已关闭（热键已自动挂起）".to_string(),
-                    ModuleState::UnsupportedOs => "非当前系统模块".to_string(),
-                    ModuleState::Faulted(e) => format!("故障舱壁隔离：{e}"),
-                };
-
-                let control = if locked {
+                row = row.child(
                     div()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .bg(t.keycap_bg)
-                        .text_size(px(11.0))
-                        .text_color(t.text_muted)
-                        .child("核心锁定")
-                        .into_any_element()
-                } else {
-                    self.render_toggle_switch(
-                        ("sw-mod", idx),
-                        active,
-                        move |this, _, window, cx| this.toggle_module(id, window, cx),
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(8.0))
+                        .bg(t.elevated_bg)
+                        .border_1()
+                        .border_color(t.hairline)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .child(
+                                    svg()
+                                        .path(icon_path)
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(if active {
+                                            t.accent_metallic
+                                        } else {
+                                            t.text_muted
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(t.text_primary)
+                                        .whitespace_nowrap()
+                                        .child(snap.manifest.name),
+                                ),
+                        )
+                        .child(self.render_toggle_switch(
+                            ("sw-mod-grid", pair_idx * 2 + sub),
+                            active,
+                            move |this, _, window, cx| this.toggle_module(id, window, cx),
+                            cx,
+                        )),
+                );
+            }
+            if pair.len() == 1 {
+                row = row.child(div().flex_1());
+            }
+            mod_grid.push(row);
+        }
+
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(self.render_page_header("高级与配置", ""))
+            .child(self.render_group_label("功能模块"))
+            .child(div().flex().flex_col().gap(px(6.0)).children(mod_grid))
+            .child(self.render_group_label("配置文件与主题"))
+            .child(self.render_grouped_card(vec![
+                self.render_setting_row(
+                    "配置目录",
+                    cfg_dir_str,
+                    self.render_button(
+                        "btn-open-cfg-dir",
+                        "打开",
+                        ButtonTone::Secondary,
+                        |this, _, _, cx| this.open_config_directory(cx),
                         cx,
+                    ),
+                ),
+                self.render_setting_row(
+                    "重载配置与主题",
+                    if custom_theme_count > 0 {
+                        format!("已加载 {custom_theme_count} 套自定义主题")
+                    } else {
+                        String::new()
+                    },
+                    self.render_button(
+                        "btn-reload-cfg-adv",
+                        "立即重载",
+                        ButtonTone::Secondary,
+                        |this, _, window, cx| this.reload_config_and_themes(true, window, cx),
+                        cx,
+                    ),
+                ),
+                self.render_setting_row(
+                    "JSON Schema 目录",
+                    schema_dir_str,
+                    self.render_button(
+                        "btn-copy-schema-dir",
+                        "复制路径",
+                        ButtonTone::Secondary,
+                        move |this, _, _, cx| {
+                            this.runtime.clipboard.mark_self_copied(&schema_copy);
+                            let _ = this.runtime.platform.copy_text(&schema_copy);
+                            this.toast_success("已复制路径");
+                            cx.notify();
+                        },
+                        cx,
+                    ),
+                ),
+            ]))
+            .child(self.render_group_label("系统权限"))
+            .child(self.render_grouped_card(vec![
+                perm_row(
+                    0,
+                    PermissionKind::Accessibility,
+                    "辅助功能",
+                    "窗口分屏与自动粘贴",
+                    cx,
+                ),
+                perm_row(
+                    1,
+                    PermissionKind::ScreenRecording,
+                    "屏幕录制",
+                    "框选截图与取色",
+                    cx,
+                ),
+            ]))
+            .into_any_element()
+    }
+
+    fn render_lexicon_direct_input_content(
+        &self,
+        field: LexiconDirectField,
+        value: &str,
+        placeholder: &'static str,
+        masked: bool,
+    ) -> AnyElement {
+        let t = self.theme;
+        let active = self.active_lexicon_field == Some(field);
+        let select_all = active && self.lexicon_input_select_all;
+        if value.is_empty() {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .when(active, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.accent_metallic)
+                            .child("▎"),
                     )
+                })
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(t.text_muted)
+                        .whitespace_nowrap()
+                        .child(placeholder),
+                )
+                .into_any_element()
+        } else if masked {
+            let dots = "•".repeat(value.chars().count().clamp(1, 36));
+            div()
+                .flex()
+                .items_center()
+                .text_size(px(12.0))
+                .text_color(t.text_primary)
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .when(select_all, |el| {
+                            el.bg(t.selected_bg).rounded(px(3.0)).px(px(2.0))
+                        })
+                        .child(dots),
+                )
+                .when(active && !select_all, |el| {
+                    el.child(div().text_color(t.accent_metallic).child("▎"))
+                })
+                .into_any_element()
+        } else if active && let Some(r) = &self.settings_draft_marked_range {
+            let s = clamp_char_boundary(value, r.start);
+            let e = clamp_char_boundary(value, r.end).max(s);
+            div()
+                .flex()
+                .items_center()
+                .text_size(px(12.0))
+                .text_color(t.text_primary)
+                .whitespace_nowrap()
+                .child(value[..s].to_string())
+                .child(
+                    div()
+                        .border_b_1()
+                        .border_color(t.accent_metallic)
+                        .text_color(t.accent_metallic)
+                        .child(value[s..e].to_string()),
+                )
+                .child(value[e..].to_string())
+                .child(div().text_color(t.accent_metallic).child("▎"))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .text_size(px(12.0))
+                .text_color(t.text_primary)
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .when(select_all, |el| {
+                            el.bg(t.selected_bg).rounded(px(3.0)).px(px(2.0))
+                        })
+                        .child(value.to_string()),
+                )
+                .when(active && !select_all, |el| {
+                    el.child(div().text_color(t.accent_metallic).child("▎"))
+                })
+                .into_any_element()
+        }
+    }
+
+    fn render_settings_lexicon(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let provider = self.lexicon_active_provider();
+        let key_src = self.cached_lexicon_key_source;
+        let (familiar, catalog, enabled_models, default_model) = self
+            .runtime
+            .config
+            .lock()
+            .map(|cfg| {
+                let entry = cfg.shared.lexicon_provider_models.get(provider.as_str());
+                (
+                    cfg.shared.lexicon_familiar_domains.clone(),
+                    effective_provider_catalog(provider, entry),
+                    effective_provider_enabled_models(provider, entry),
+                    effective_provider_default_model(provider, entry),
+                )
+            })
+            .unwrap_or_else(|_| {
+                (
+                    String::new(),
+                    effective_provider_catalog(provider, None),
+                    effective_provider_enabled_models(provider, None),
+                    effective_provider_default_model(provider, None),
+                )
+            });
+
+        let header_row = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(self.render_page_header("术语簿", ""))
+            .child(self.render_segmented(
+                "seg-lex-sub",
+                &[
+                    (LexiconSubTab::Service, "服务配置"),
+                    (LexiconSubTab::ProfileLibrary, "画像与词库"),
+                ],
+                self.lexicon_sub_tab,
+                |this, sub, cx| {
+                    if this.lexicon_sub_tab != sub {
+                        this.lexicon_sub_tab = sub;
+                        this.clear_settings_draft();
+                        cx.notify();
+                    }
+                },
+                cx,
+            ));
+
+        let body = match self.lexicon_sub_tab {
+            LexiconSubTab::Service => {
+                let key_placeholder = if key_src == Some(GeminiKeySource::EnvVar)
+                    && self.lexicon_api_key_input.is_empty()
+                {
+                    "使用环境变量，输入可覆盖"
+                } else {
+                    "输入或粘贴 API Key"
                 };
 
-                div()
+                let api_key_active = self.active_lexicon_field == Some(LexiconDirectField::ApiKey);
+                let api_key_has_text = !self.lexicon_api_key_input.is_empty();
+                let api_key_row = div()
                     .px(px(14.0))
                     .py(px(10.0))
                     .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(t.text_primary)
+                            .child("API Key"),
+                    )
+                    .child(
+                        div()
+                            .id("lex-direct-apikey")
+                            .w_full()
+                            .h(px(34.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(t.window_bg)
+                            .border_1()
+                            .border_color(if api_key_active {
+                                t.accent_metallic
+                            } else {
+                                t.hairline
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.settings_inline_draft = None;
+                                this.active_lexicon_field = Some(LexiconDirectField::ApiKey);
+                                this.lexicon_input_select_all = false;
+                                this.settings_draft_marked_range = None;
+                                window.focus(&this.focus_handle, cx);
+                                window.notify_text_input_changed(&this.focus_handle);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .child(self.render_lexicon_direct_input_content(
+                                        LexiconDirectField::ApiKey,
+                                        &self.lexicon_api_key_input,
+                                        key_placeholder,
+                                        !self.settings_draft_reveal_secret,
+                                    )),
+                            )
+                            .when(api_key_has_text, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .id("lex-apikey-reveal")
+                                                .h(px(22.0))
+                                                .px(px(6.0))
+                                                .rounded(px(4.0))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(10.5))
+                                                .text_color(t.text_muted)
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(t.selected_bg)
+                                                        .text_color(t.text_primary)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.settings_draft_reveal_secret =
+                                                        !this.settings_draft_reveal_secret;
+                                                    window.focus(&this.focus_handle, cx);
+                                                    cx.notify();
+                                                }))
+                                                .child(if self.settings_draft_reveal_secret {
+                                                    "隐藏"
+                                                } else {
+                                                    "显示"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("lex-apikey-clear")
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded(px(4.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.selected_bg))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.lexicon_api_key_input.clear();
+                                                    this.lexicon_input_select_all = false;
+                                                    this.settings_draft_marked_range = None;
+                                                    this.settings_draft_reveal_secret = false;
+                                                    this.persist_lexicon_api_key_input();
+                                                    window.notify_text_input_changed(
+                                                        &this.focus_handle,
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    svg()
+                                                        .path("icons/x.svg")
+                                                        .size(px(11.0))
+                                                        .text_color(t.text_muted),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    )
+                    .into_any_element();
+
+                let mut service_rows = vec![self.render_setting_row(
+                    "供应商",
+                    "",
+                    self.render_segmented(
+                        "seg-lex-provider",
+                        &[
+                            (LexiconProvider::Gemini, "Gemini"),
+                            (LexiconProvider::DeepSeek, "DeepSeek"),
+                            (LexiconProvider::Custom, "自定义"),
+                        ],
+                        provider,
+                        |this, p, cx| this.set_lexicon_provider(p, cx),
+                        cx,
+                    ),
+                )];
+
+                if provider == LexiconProvider::Custom {
+                    let base_url_active =
+                        self.active_lexicon_field == Some(LexiconDirectField::BaseUrl);
+                    let base_url_has_text = !self.lexicon_base_url_input.is_empty();
+                    let base_url_row = div()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(t.text_primary)
+                                .child("接口地址"),
+                        )
+                        .child(
+                            div()
+                                .id("lex-direct-baseurl")
+                                .w_full()
+                                .h(px(34.0))
+                                .px(px(10.0))
+                                .rounded(px(7.0))
+                                .bg(t.window_bg)
+                                .border_1()
+                                .border_color(if base_url_active {
+                                    t.accent_metallic
+                                } else {
+                                    t.hairline
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .cursor_text()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.settings_inline_draft = None;
+                                    this.active_lexicon_field = Some(LexiconDirectField::BaseUrl);
+                                    this.lexicon_input_select_all = false;
+                                    this.settings_draft_marked_range = None;
+                                    window.focus(&this.focus_handle, cx);
+                                    window.notify_text_input_changed(&this.focus_handle);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .child(self.render_lexicon_direct_input_content(
+                                            LexiconDirectField::BaseUrl,
+                                            &self.lexicon_base_url_input,
+                                            "https://api.openai.com/v1",
+                                            false,
+                                        )),
+                                )
+                                .when(base_url_has_text, |el| {
+                                    el.child(
+                                        div()
+                                            .id("lex-baseurl-clear")
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.selected_bg))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.lexicon_base_url_input.clear();
+                                                this.lexicon_input_select_all = false;
+                                                this.settings_draft_marked_range = None;
+                                                this.persist_lexicon_base_url_input();
+                                                window.notify_text_input_changed(
+                                                    &this.focus_handle,
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/x.svg")
+                                                    .size(px(11.0))
+                                                    .text_color(t.text_muted),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .into_any_element();
+                    service_rows.push(base_url_row);
+                }
+
+                service_rows.push(api_key_row);
+
+                let enabled_count = catalog
+                    .iter()
+                    .filter(|m| enabled_models.iter().any(|e| e == *m))
+                    .count();
+                let count_label = if catalog.is_empty() {
+                    String::new()
+                } else {
+                    format!("显示 {enabled_count} / {}", catalog.len())
+                };
+
+                let fetching = self.lexicon_models_fetching;
+                let fetch_note = self.lexicon_models_fetch_note.clone();
+                let models_header = div()
+                    .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                svg()
-                                    .path(icon_path)
-                                    .size(px(16.0))
-                                    .text_color(t.accent_metallic),
-                            )
+                            .gap(px(8.0))
+                            .child(self.render_group_label("模型列表"))
+                            .when(!count_label.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_muted)
+                                        .whitespace_nowrap()
+                                        .child(count_label),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w(px(0.0))
+                            .when_some(fetch_note, |el, note| {
+                                el.child(
+                                    div()
+                                        .max_w(px(180.0))
+                                        .overflow_hidden()
+                                        .text_size(px(10.5))
+                                        .text_color(t.text_muted)
+                                        .whitespace_nowrap()
+                                        .child(note),
+                                )
+                            })
                             .child(
                                 div()
+                                    .id("btn-lex-refresh-models")
+                                    .h(px(24.0))
+                                    .px(px(9.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(6.0))
+                                    .bg(t.keycap_bg)
+                                    .border_1()
+                                    .border_color(t.keycap_border)
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .text_color(t.text_primary)
-                                            .child(snap.manifest.name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(t.text_muted)
-                                            .child(subtitle),
-                                    ),
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(if fetching {
+                                        t.text_muted
+                                    } else {
+                                        t.text_primary
+                                    })
+                                    .whitespace_nowrap()
+                                    .when(!fetching, |el| el.cursor_pointer())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.lexicon_models_fetching {
+                                            this.refresh_lexicon_models_from_provider(cx);
+                                        }
+                                    }))
+                                    .child(if fetching { "拉取中…" } else { "刷新列表" }),
                             ),
-                    )
-                    .child(control)
-                    .into_any_element()
-            })
-            .collect();
+                    );
 
-        let open_cfg_path = cfg_dir_str.clone();
-        let open_cfg_btn = self.render_pill_button(
-            "btn-open-cfg-dir",
-            "打开目录",
-            false,
-            move |this, _, window, cx| {
-                this.execute_module_action(
-                    "builtin.quick_run",
-                    "open_url",
-                    nookim_sdk::Payload::Text(open_cfg_path.clone()),
-                    window,
-                    cx,
-                );
-            },
-            cx,
-        );
+                let mut model_rows: Vec<AnyElement> = if catalog.is_empty() {
+                    vec![
+                        div()
+                            .px(px(14.0))
+                            .py(px(14.0))
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child("点击右上角刷新列表，或在下方手动添加模型")
+                            .into_any_element(),
+                    ]
+                } else {
+                    catalog
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, m)| {
+                            let is_def = m == &default_model;
+                            let is_enabled = enabled_models.iter().any(|e| e == m);
+                            let m_def = m.clone();
+                            let m_toggle = m.clone();
+                            div()
+                                .px(px(14.0))
+                                .py(px(8.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .id(("lex-model-def", idx))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_lexicon_default_model(&m_def, cx);
+                                        }))
+                                        .child(if is_def {
+                                            svg()
+                                                .path("icons/check.svg")
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(t.accent_metallic)
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .w(px(13.0))
+                                                .h(px(13.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    div()
+                                                        .w(px(9.0))
+                                                        .h(px(9.0))
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(t.hairline),
+                                                )
+                                                .into_any_element()
+                                        })
+                                        .child(
+                                            div()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .text_size(px(12.0))
+                                                .text_color(if is_enabled {
+                                                    t.text_primary
+                                                } else {
+                                                    t.text_muted
+                                                })
+                                                .whitespace_nowrap()
+                                                .child(m.clone()),
+                                        )
+                                        .when(is_def, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.selected_bg)
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.accent_metallic)
+                                                    .whitespace_nowrap()
+                                                    .child("默认"),
+                                            )
+                                        }),
+                                )
+                                .child(self.render_toggle_switch(
+                                    ("sw-lex-model", idx),
+                                    is_enabled,
+                                    move |this, _, _, cx| {
+                                        this.toggle_lexicon_model_enabled(&m_toggle, cx);
+                                    },
+                                    cx,
+                                ))
+                                .into_any_element()
+                        })
+                        .collect()
+                };
+
+                let add_active = self.active_lexicon_field == Some(LexiconDirectField::AddModel);
+                let add_has_text = !self.lexicon_add_model_input.is_empty();
+                let add_model_row = div()
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("lex-direct-add-model")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h(px(30.0))
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .bg(t.window_bg)
+                            .border_1()
+                            .border_color(if add_active {
+                                t.accent_metallic
+                            } else {
+                                t.hairline
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.settings_inline_draft = None;
+                                this.active_lexicon_field = Some(LexiconDirectField::AddModel);
+                                this.lexicon_input_select_all = false;
+                                this.settings_draft_marked_range = None;
+                                window.focus(&this.focus_handle, cx);
+                                window.notify_text_input_changed(&this.focus_handle);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .child(self.render_lexicon_direct_input_content(
+                                        LexiconDirectField::AddModel,
+                                        &self.lexicon_add_model_input,
+                                        "输入模型 ID 回车添加，如 gemini-4-hydrogen",
+                                        false,
+                                    )),
+                            )
+                            .when(add_has_text, |el| {
+                                el.child(
+                                    div()
+                                        .id("lex-add-model-clear")
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.selected_bg))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.lexicon_add_model_input.clear();
+                                            this.lexicon_input_select_all = false;
+                                            this.settings_draft_marked_range = None;
+                                            window.notify_text_input_changed(&this.focus_handle);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/x.svg")
+                                                .size(px(11.0))
+                                                .text_color(t.text_muted),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(self.render_button(
+                        "btn-lex-add-model",
+                        "添加",
+                        ButtonTone::Secondary,
+                        |this, _, window, cx| {
+                            this.add_lexicon_model_to_active_provider(cx);
+                            window.notify_text_input_changed(&this.focus_handle);
+                        },
+                        cx,
+                    ))
+                    .into_any_element();
+                model_rows.push(add_model_row);
+
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(self.render_group_label("模型服务"))
+                    .child(self.render_grouped_card(service_rows))
+                    .child(models_header)
+                    .child(self.render_grouped_card(model_rows))
+                    .into_any_element()
+            }
+            LexiconSubTab::ProfileLibrary => {
+                let familiar_for_btn = familiar.clone();
+                let familiar_row = div()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_setting_row(
+                        "熟悉领域",
+                        familiar,
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(self.render_button(
+                                "btn-lex-fam-edit",
+                                "编辑",
+                                ButtonTone::Secondary,
+                                move |this, _, window, cx| {
+                                    this.clear_settings_draft();
+                                    this.settings_inline_draft = Some(SettingsInlineDraft {
+                                        kind: SettingsDraftKind::LexiconFamiliarDomains,
+                                        value: familiar_for_btn.clone(),
+                                    });
+                                    window.focus(&this.focus_handle, cx);
+                                    window.notify_text_input_changed(&this.focus_handle);
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(self.render_button(
+                                "btn-lex-fam-reset",
+                                "默认",
+                                ButtonTone::Secondary,
+                                |this, _, _, cx| this.reset_lexicon_familiar_domains(cx),
+                                cx,
+                            ))
+                            .into_any_element(),
+                    ))
+                    .when_some(
+                        self.render_inline_draft_box(
+                            SettingsDraftKind::LexiconFamiliarDomains,
+                            "输入熟悉领域（如 UI设计、独立开发）后回车保存",
+                            cx,
+                        ),
+                        |el, box_el| el.child(div().px(px(10.0)).pb(px(10.0)).child(box_el)),
+                    )
+                    .into_any_element();
+
+                let card_count = self.runtime.lexicon.count();
+                let watch_count = self.runtime.lexicon.watchlist_count();
+
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(self.render_group_label("熟区画像"))
+                    .child(self.render_grouped_card(vec![familiar_row]))
+                    .child(self.render_group_label("词库数据"))
+                    .child(self.render_grouped_card(vec![self.render_setting_row(
+                        format!("已沉淀 {card_count} 条 · 待查 {watch_count} 项"),
+                        "导出或导入本地词库文件",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(self.render_button(
+                                "btn-lex-exp-json",
+                                "导出 JSON",
+                                ButtonTone::Secondary,
+                                |this, _, _, cx| this.export_lexicon_json(cx),
+                                cx,
+                            ))
+                            .child(self.render_button(
+                                "btn-lex-imp-json",
+                                "导入 JSON",
+                                ButtonTone::Secondary,
+                                |this, _, _, cx| this.import_lexicon_json(cx),
+                                cx,
+                            ))
+                            .child(self.render_button(
+                                "btn-lex-exp-md",
+                                "导出 MD",
+                                ButtonTone::Secondary,
+                                |this, _, _, cx| this.export_lexicon_markdown(cx),
+                                cx,
+                            ))
+                            .into_any_element(),
+                    )]))
+                    .into_any_element()
+            }
+        };
 
         div()
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(self.render_page_header(
-                "模块与诊断",
-                "正交内生模块热启停、故障舱壁隔离与四层本地配置位置",
-            ))
-            .child(self.render_group_label("内生模块"))
-            .child(self.render_grouped_card(mod_rows))
-            .child(self.render_group_label("系统诊断"))
-            .child(self.render_grouped_card(vec![
-                self.render_setting_row(
-                    "运行环境",
-                    os_label,
-                    div().into_any_element(),
-                ),
-                self.render_setting_row("四层配置目录", cfg_dir_str, open_cfg_btn),
-            ]))
+            .child(header_row)
+            .child(body)
             .into_any_element()
     }
 }
